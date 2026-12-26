@@ -1593,7 +1593,8 @@ state_keys = {
     'global_conservative': None, 'global_aggressive': None, 'global_speculative': None,
     'ai_cache': None, 'profit_target_pct': 100, 'stop_loss_pct': 30,
     'current_sentiment': None, 'active_tab': 0, 'last_ai_refresh': None,
-    'chat_history': [], 'initial_ai_message_sent': False
+    'chat_history': [], 'initial_ai_message_sent': False,
+    'last_selected_expiry': None
 }
 for key, default in state_keys.items():
     if key not in st.session_state:
@@ -2469,7 +2470,9 @@ with t_dashboard:
             'atm_target': atm_target,
             'atm_stop': atm_stop,
             'vix': vix,
-            'atr_pct': atr_pct  # <-- ADD THIS LINE
+            'atr_pct': atr_pct,
+            'economic_events': economic_events,
+            'upcoming_earnings': upcoming_earnings,
         }
         
         # --- Generate recommendation ---
@@ -2684,6 +2687,9 @@ MY RECOMMENDATION: {decision['recommendation']}
 - Stop Loss: ${decision['stop_loss']:.2f}
 - Target: ${decision['target_price']:.2f}
 - Position Size: {decision['position_size']}
+- Signal Type: {decision['signal_type']}
+- Allocation: ${decision['alloc_usd']:.0f} (Est. Shares: {decision['est_shares']})
+- Data Mode: {'PROXY_MODE' if decision['proxy_mode'] else 'LIVE_CATALYSTS'}
 
 Provide a 3-4 sentence insight that:
 1. Acknowledges the macro environment and how it affects this trade
@@ -3467,9 +3473,11 @@ with t_ai:
                 'market_confidence': weighted_confidence,
                 'vix': vix,
                 'atr_pct': atr_pct
+                'economic_events': economic_events,
+                'upcoming_earnings': upcoming_earnings,
             }
             
-            decision = get_trading_recommendation(decision_data)
+            decision = get_trading_recommendation(decision_data, cfg)
             
             # Build macro context
             macro_context = f"""
