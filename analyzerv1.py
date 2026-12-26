@@ -3392,18 +3392,17 @@ with t_ai:
             """Generate the comprehensive AI insight with macro context"""
             if not st.session_state.price or not st.session_state.expiries:
                 return None
-            
+
             S = st.session_state.price
             hist_data = st.session_state.hist_data
-            
-            # Get all the metrics
+
             vix = get_vix()
             atr_val, atr_pct = calculate_atr(hist_data)
             rsi_val = calculate_rsi(hist_data)
             hv_val = calculate_hv(hist_data)
-            
+
             current_expiry = st.session_state.last_selected_expiry if st.session_state.last_selected_expiry else (st.session_state.expiries[0] if st.session_state.expiries else None)
-            
+
             if current_expiry:
                 calls_df, _ = get_cached_option_chain(ticker, current_expiry)
                 if calls_df is not None and not calls_df.empty:
@@ -3413,17 +3412,14 @@ with t_ai:
                     current_iv = 0.35
             else:
                 current_iv = 0.35
-            
+
             iv_hv_spread, _ = calculate_iv_hv_spread(current_iv, hv_val)
-            
+
             earnings_date = get_earnings_date(ticker)
-            if earnings_date:
-                days_to_earnings = (earnings_date - datetime.now().date()).days
-            else:
-                days_to_earnings = None
-            
+            days_to_earnings = (earnings_date - datetime.now().date()).days if earnings_date else None
+
             beta, _ = calculate_beta(ticker)
-            
+
             try:
                 if current_expiry:
                     calls_df, puts_df = get_cached_option_chain(ticker, current_expiry)
@@ -3435,11 +3431,11 @@ with t_ai:
                     skew = 0
             except:
                 skew = 0
-            
+
             curr, prev = get_technicals(hist_data)
             ema_status = "Bullish Cross" if curr['ema8'] > curr['ema20'] else "Bearish Separation"
             term_structure = "Neutral"
-            
+
             pc_ratio = 0.5
             try:
                 pc_ratio, pc_sentiment, pc_interpretation, call_vol, put_vol = calculate_put_call_ratio(ticker, current_expiry)
@@ -3447,19 +3443,20 @@ with t_ai:
                     pc_ratio = 0.5
             except:
                 pc_ratio = 0.5
-            
+
             sentiment_data = getattr(st.session_state, 'current_sentiment', None)
             sentiment_score = sentiment_data.get('sentiment_score', 0) if sentiment_data else 0
-            
+
             weighted_verdict, weighted_confidence = calculate_weighted_verdict(
                 vix, rsi_val, iv_hv_spread, sentiment_score, skew, beta
             )
-            
-            # Get macro data
+
             macro_data = get_macro_data()
             sector, industry = get_sector_for_ticker(ticker)
-            
-            # Get the trading recommendation
+
+            economic_events = get_economic_events(days_ahead=10)
+            upcoming_earnings = get_upcoming_earnings(ticker, days_ahead=10)
+
             decision_data = {
                 'price': S,
                 'rsi': rsi_val,
@@ -3472,14 +3469,13 @@ with t_ai:
                 'market_verdict': weighted_verdict,
                 'market_confidence': weighted_confidence,
                 'vix': vix,
-                'atr_pct': atr_pct
+                'atr_pct': atr_pct,
                 'economic_events': economic_events,
                 'upcoming_earnings': upcoming_earnings,
             }
-            
+
             decision = get_trading_recommendation(decision_data, cfg)
-            
-            # Build macro context
+
             macro_context = f"""
 MACRO CONTEXT:
 - VIX: {macro_data.get('vix', 15):.1f} ({macro_data.get('regime', 'Neutral')})
@@ -3487,16 +3483,13 @@ MACRO CONTEXT:
 - Market Regime: {macro_data.get('regime_description', 'Normal')}
 - Earnings: {f"Next earnings in {days_to_earnings} days" if earnings_date and days_to_earnings > 0 else "No upcoming earnings" if not earnings_date else f"Earnings {abs(days_to_earnings)} days ago"}
 """
-            
-            # Build sector performance context
+
             sector_performance = ""
             if macro_data.get('sector_data'):
                 sector_performance = "SECTOR PERFORMANCE (5-Day):\n"
                 for sector_name, data in macro_data['sector_data'].items():
                     sector_performance += f"- {sector_name}: {data['change_5d']:+.1f}%\n"
-            
-            # Get stock-specific news
-            stock_news_context = ""
+
             stock_news = get_stock_news(ticker, limit=5)
             if stock_news:
                 stock_news_context = f"\n{ticker}-SPECIFIC NEWS (Last 7 Days):\n"
@@ -3510,27 +3503,20 @@ MACRO CONTEXT:
                     stock_news_context += f"   Source: {source} | Date: {date}\n\n"
             else:
                 stock_news_context = f"\nNo recent news found for {ticker} in the last 7 days.\n"
-            
-            # ============================================================
-            # NEW: Build events context for AI (in AI Research tab)
-            # ============================================================
+
             events_context = ""
-            economic_events = get_economic_events(days_ahead=10)
             if economic_events:
                 events_context = "UPCOMING ECONOMIC EVENTS (Next 10 Days):\n"
-                for event in economic_events[:5]:  # Top 5 events
+                for event in economic_events[:5]:
                     days_until = event.get('days_until', 0)
                     impact = event.get('impact', 'Low')
                     event_name = event.get('event', 'Unknown')
                     events_context += f"- {event_name}: {days_until} days away ({impact} impact)\n"
-            
-            # Add earnings event
-            earnings_event = get_upcoming_earnings(ticker, days_ahead=10)
-            if earnings_event:
-                days_until = earnings_event.get('days_until', 0)
+
+            if upcoming_earnings:
+                days_until = upcoming_earnings.get('days_until', 0)
                 events_context += f"- EARNINGS for {ticker}: {days_until} days away (HIGH impact)\n"
-            
-            # Build the comprehensive AI prompt
+
             ai_prompt = f"""
 You are a professional options trader and quantitative analyst. Based on the following comprehensive data for {ticker}, provide a concise trading insight.
 
@@ -3566,6 +3552,9 @@ MY RECOMMENDATION: {decision['recommendation']}
 - Stop Loss: ${decision['stop_loss']:.2f}
 - Target: ${decision['target_price']:.2f}
 - Position Size: {decision['position_size']}
+- Signal Type: {decision['signal_type']}
+- Allocation: ${decision['alloc_usd']:.0f} (Est. Shares: {decision['est_shares']})
+- Data Mode: {'PROXY_MODE' if decision['proxy_mode'] else 'LIVE_CATALYSTS'}
 
 Provide a 3-4 sentence insight that:
 1. Acknowledges the macro environment and how it affects this trade
@@ -3577,7 +3566,7 @@ Provide a 3-4 sentence insight that:
 
 Keep it professional, concise, and actionable. Focus on the intersection of macro trends, sector performance, stock catalysts, upcoming events, and this specific stock.
 """
-            
+
             try:
                 groq_api_key = st.secrets.get("GROQ_API_KEY")
                 if groq_api_key:
@@ -3587,7 +3576,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                         return response
             except:
                 pass
-            
+
             return None
         
         # Function to send initial AI message
