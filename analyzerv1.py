@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 from scipy.stats import norm
+from dataclasses import dataclass
 from groq import Groq
 import time
 import warnings
@@ -12,6 +13,21 @@ warnings.filterwarnings('ignore')
 
 # --- PAGE CONFIG MUST BE FIRST ---
 st.set_page_config(page_title="Analyst Pro Options Suite v7", layout="wide")
+
+@dataclass
+class AnalyzerConfig:
+    enable_bounce_buy: bool = False
+    bounce_rsi_max: float = 35.0
+    bounce_bb_max: float = 35.0
+    bounce_alt_rsi_max: float = 38.0
+    bounce_alt_bb_max: float = 25.0
+    bounce_target_mult: float = 0.75
+    bounce_size_mult: float = 0.50
+    weekly_budget: float = 1000.0
+    max_positions_per_week: int = 2
+    proxy_mode: bool = True
+    require_exit_alarms: bool = True
+
 
 # --- SIMPLE CACHE FOR AI RESPONSES ---
 class SimpleCache:
@@ -1605,7 +1621,24 @@ with st.sidebar:
     stop_loss_pct = st.slider("Max Stop Loss (%)", 10, 100, 30, step=5)
     st.session_state.profit_target_pct = profit_target_pct
     st.session_state.stop_loss_pct = stop_loss_pct
-    
+    st.divider()
+    st.subheader("💵 Weekly Plan ($1,000)")
+    weekly_budget = st.number_input("Weekly Budget ($)", min_value=100.0, max_value=100000.0, value=1000.0, step=100.0)
+    max_positions_per_week = st.slider("Max Positions / Week", 1, 5, 2)
+    enable_bounce_buy = st.checkbox("Opt-in BOUNCE_BUY (Relief)", value=False)
+    bounce_target_mult = st.slider("BOUNCE Target Mult", 0.50, 1.25, 0.75, step=0.05)
+    bounce_size_mult = st.slider("BOUNCE Size Mult", 0.25, 1.00, 0.50, step=0.05)
+
+    has_live_sentiment = st.session_state.current_sentiment is not None
+    cfg = AnalyzerConfig(
+        enable_bounce_buy=enable_bounce_buy,
+        bounce_target_mult=bounce_target_mult,
+        bounce_size_mult=bounce_size_mult,
+        weekly_budget=weekly_budget,
+        max_positions_per_week=max_positions_per_week,
+        proxy_mode=not has_live_sentiment,
+    )
+   
     st.divider()
     
     # --- Workspace Adjuster (only shows if expiries exist) ---
@@ -1777,34 +1810,36 @@ if fetch_btn:
 # ========================
 # TRADING RECOMMENDATION ENGINE (GLOBAL)
 # ========================
-def get_trading_recommendation(data):
+def get_trading_recommendation(data, cfg: AnalyzerConfig = AnalyzerConfig()):
     """
     Contextual trading recommendation based on market regime and stock conditions.
-    Includes impact from upcoming economic events.
-    
-    Returns: dict with recommendation details
+    Includes impact from upcoming economic events, opt-in BOUNCE_BUY relief signals,
+    0.75x bounce target scaling, and $1,000 weekly budget sizing.
     """
-    
     # --- Layer 1: Market Regime ---
     vix = data.get('vix', 15)
-    
+
     if vix < 12:
         regime = "low_vol"
-        regime_modifier = 0.8
         regime_desc = "Low Volatility - Options cheap, but low premiums"
+        buy_threshold = 1.0
+        strong_buy_threshold = 3.0
     elif vix < 20:
         regime = "optimal"
-        regime_modifier = 1.0
         regime_desc = "Optimal - Normal volatility regime"
+        buy_threshold = 1.5
+        strong_buy_threshold = 3.5
     elif vix < 25:
         regime = "elevated"
-        regime_modifier = 1.3
         regime_desc = "Elevated Volatility - Options expensive, higher gamma potential"
+        buy_threshold = 2.5
+        strong_buy_threshold = 4.5
     else:
         regime = "high_vol"
-        regime_modifier = 1.6
         regime_desc = "High Volatility - Options overpriced, caution advised"
-    
+        buy_threshold = 3.5
+        strong_buy_threshold = 5.5
+
     # --- Layer 2: Stock-Specific Technicals ---
     rsi = data.get('rsi', 50)
     ema_status = data.get('ema_status', 'neutral')
@@ -1816,21 +1851,17 @@ def get_trading_recommendation(data):
     market_confidence = data.get('market_confidence', 0)
     price = data.get('price', 100)
     atr_pct = data.get('atr_pct', 3.0)
-    
-    # ============================================================
-    # NEW: Event Impact Analysis
-    # ============================================================
+
+    # --- Event Impact Analysis ---
     events = data.get('economic_events', [])
-    event_impact_score = 0
+    event_impact_score = 0.0
     high_impact_events_coming = 0
     event_details = []
-    
+
     if events:
         for event in events:
             days_until = event.get('days_until', 99)
             impact = event.get('impact', 'Low')
-            
-            # Only consider events in the next 10 days
             if 0 <= days_until <= 10:
                 if impact == 'High':
                     high_impact_events_coming += 1
@@ -1839,372 +1870,215 @@ def get_trading_recommendation(data):
                 elif impact == 'Medium':
                     event_impact_score += 0.5
                     event_details.append(f"🟡 {event['event']} in {days_until}d")
-                
-                # Closer events have more impact
                 if days_until <= 3:
                     event_impact_score += 0.5
     else:
         event_details.append("No major economic events in the next 10 days")
-    
-    # ============================================================
-    # NEW: Earnings Impact for this specific ticker
-    # ============================================================
+
     upcoming_earnings = data.get('upcoming_earnings', None)
     earnings_event_details = ""
-    
     if upcoming_earnings:
         days_until_earnings = upcoming_earnings.get('days_until', 99)
         if 0 <= days_until_earnings <= 10:
-            event_impact_score += 2.0  # Earnings are always high impact
+            event_impact_score += 2.0
             high_impact_events_coming += 1
             earnings_event_details = f"🔴 EARNINGS in {days_until_earnings} days - HIGH VOLATILITY EXPECTED"
             event_details.append(earnings_event_details)
-    
-    # ============================================================
-    # Layer 3: Factor Analysis with Weights (existing logic)
-    # ============================================================
-    bullish_score = 0
-    bearish_score = 0
+
+    # --- Layer 3: Factor Analysis ---
+    bullish_score = 0.0
+    bearish_score = 0.0
     strong_bullish = 0
     strong_bearish = 0
     factor_details = []
-    
-    # 1. RSI (Weight: 0.25)
+
     if rsi < 30:
-        bullish_score += 2.5
-        strong_bullish += 1
-        factor_details.append("✅ RSI: OVERSOLD (Strong BUY)")
+        bullish_score += 2.5; strong_bullish += 1; factor_details.append("✅ RSI: OVERSOLD (Strong BUY)")
     elif rsi < 35:
-        bullish_score += 2.0
-        strong_bullish += 1
-        factor_details.append("✅ RSI: Nearing oversold (BUY)")
+        bullish_score += 2.0; strong_bullish += 1; factor_details.append("✅ RSI: Nearing oversold (BUY)")
     elif rsi < 40:
-        bullish_score += 1.0
-        factor_details.append("🟡 RSI: Approaching oversold")
+        bullish_score += 1.0; factor_details.append("🟡 RSI: Approaching oversold")
     elif rsi < 45:
-        bullish_score += 0.5
-        factor_details.append("🟡 RSI: Lower neutral")
+        bullish_score += 0.5; factor_details.append("🟡 RSI: Lower neutral")
     elif rsi > 70:
-        bearish_score += 2.5
-        strong_bearish += 1
-        factor_details.append("❌ RSI: OVERBOUGHT (Strong SELL)")
+        bearish_score += 2.5; strong_bearish += 1; factor_details.append("❌ RSI: OVERBOUGHT (Strong SELL)")
     elif rsi > 65:
-        bearish_score += 1.0
-        factor_details.append("❌ RSI: Nearing overbought")
+        bearish_score += 1.0; factor_details.append("❌ RSI: Nearing overbought")
     elif rsi > 60:
-        bearish_score += 0.5
-        factor_details.append("🟡 RSI: Upper neutral")
+        bearish_score += 0.5; factor_details.append("🟡 RSI: Upper neutral")
     else:
         factor_details.append("⚪ RSI: Neutral")
-    
-    # 2. IV/HV Spread (Weight: 0.20)
+
     if iv_hv_spread < -10:
-        bullish_score += 2.0
-        strong_bullish += 1
-        factor_details.append("✅ IV/HV: CHEAP options (Strong BUY)")
+        bullish_score += 2.0; strong_bullish += 1; factor_details.append("✅ IV/HV: CHEAP options (Strong BUY)")
     elif iv_hv_spread < -5:
-        bullish_score += 1.0
-        factor_details.append("🟡 IV/HV: Slightly cheap")
+        bullish_score += 1.0; factor_details.append("🟡 IV/HV: Slightly cheap")
     elif iv_hv_spread > 10:
-        bearish_score += 1.5
-        strong_bearish += 1
-        factor_details.append("❌ IV/HV: EXPENSIVE options (Avoid)")
+        bearish_score += 1.5; strong_bearish += 1; factor_details.append("❌ IV/HV: EXPENSIVE options (Avoid)")
     elif iv_hv_spread > 5:
-        bearish_score += 0.5
-        factor_details.append("🟡 IV/HV: Slightly expensive")
+        bearish_score += 0.5; factor_details.append("🟡 IV/HV: Slightly expensive")
     else:
         factor_details.append("⚪ IV/HV: Fair value")
-    
-    # 3. EMA Status (Weight: 0.15)
+
     if ema_status in ["Bullish Cross", "bullish"]:
-        bullish_score += 1.5
-        strong_bullish += 1
-        factor_details.append("✅ 8/20 EMA: Bullish (Uptrend)")
+        bullish_score += 1.5; strong_bullish += 1; factor_details.append("✅ 8/20 EMA: Bullish (Uptrend)")
     elif ema_status in ["Bearish Separation", "bearish"]:
-        bearish_score += 1.5
-        strong_bearish += 1
-        factor_details.append("❌ 8/20 EMA: Bearish (Downtrend)")
+        bearish_score += 1.5; strong_bearish += 1; factor_details.append("❌ 8/20 EMA: Bearish (Downtrend)")
     else:
         factor_details.append("⚪ 8/20 EMA: Neutral")
-    
-    # 4. Market Verdict (Weight: 0.15)
+
     if "BUY" in market_verdict and market_confidence >= 65:
-        bullish_score += 1.5
-        strong_bullish += 1
-        factor_details.append(f"✅ Market Verdict: BUY ({market_confidence:.0f}%)")
+        bullish_score += 1.5; strong_bullish += 1; factor_details.append(f"✅ Market Verdict: BUY ({market_confidence:.0f}%)")
     elif "WAIT" in market_verdict:
         factor_details.append("🟡 Market Verdict: WAIT")
     elif "DROP" in market_verdict:
-        bearish_score += 1.5
-        strong_bearish += 1
-        factor_details.append("❌ Market Verdict: DROP")
-    
-    # 5. Put/Call Ratio (Weight: 0.10)
+        bearish_score += 1.5; factor_details.append("❌ Market Verdict: DROP")
+
     if pcr < 0.6:
-        bullish_score += 1.5
-        strong_bullish += 1
-        factor_details.append(f"✅ PCR: Very Bullish ({pcr:.2f})")
+        bullish_score += 1.5; strong_bullish += 1; factor_details.append(f"✅ PCR: Very Bullish ({pcr:.2f})")
     elif pcr < 0.8:
-        bullish_score += 0.5
-        factor_details.append(f"🟡 PCR: Bullish ({pcr:.2f})")
+        bullish_score += 0.5; factor_details.append(f"🟡 PCR: Bullish ({pcr:.2f})")
     elif pcr > 1.2:
-        bearish_score += 1.0
-        strong_bearish += 1
-        factor_details.append(f"❌ PCR: Bearish ({pcr:.2f})")
+        bearish_score += 1.0; strong_bearish += 1; factor_details.append(f"❌ PCR: Bearish ({pcr:.2f})")
     else:
         factor_details.append(f"⚪ PCR: Neutral ({pcr:.2f})")
-    
-    # 6. Bollinger Position (Weight: 0.10)
+
     if bollinger_pos < 20:
-        bullish_score += 1.0
-        strong_bullish += 1
-        factor_details.append(f"✅ Bollinger: Near lower band ({bollinger_pos:.0f}%)")
+        bullish_score += 1.0; strong_bullish += 1; factor_details.append(f"✅ Bollinger: Near lower band ({bollinger_pos:.0f}%)")
     elif bollinger_pos < 30:
-        bullish_score += 0.5
-        factor_details.append(f"🟡 Bollinger: Lower half ({bollinger_pos:.0f}%)")
+        bullish_score += 0.5; factor_details.append(f"🟡 Bollinger: Lower half ({bollinger_pos:.0f}%)")
     elif bollinger_pos > 80:
-        bearish_score += 1.0
-        strong_bearish += 1
-        factor_details.append(f"❌ Bollinger: Near upper band ({bollinger_pos:.0f}%)")
+        bearish_score += 1.0; strong_bearish += 1; factor_details.append(f"❌ Bollinger: Near upper band ({bollinger_pos:.0f}%)")
     elif bollinger_pos > 70:
-        bearish_score += 0.5
-        factor_details.append(f"🟡 Bollinger: Upper half ({bollinger_pos:.0f}%)")
+        bearish_score += 0.5; factor_details.append(f"🟡 Bollinger: Upper half ({bollinger_pos:.0f}%)")
     else:
         factor_details.append(f"⚪ Bollinger: Middle range ({bollinger_pos:.0f}%)")
-    
-    # 7. Beta (Risk Penalty)
+
     if beta > 1.5:
-        risk_penalty = 1.0
         factor_details.append(f"🔴 Risk: HIGH BETA ({beta:.2f}) - Position size reduced")
     elif beta > 1.2:
-        risk_penalty = 0.5
         factor_details.append(f"🟡 Risk: Elevated BETA ({beta:.2f}) - Position size reduced")
     else:
-        risk_penalty = 0
         factor_details.append(f"🟢 Risk: Normal BETA ({beta:.2f})")
-    
-    # ============================================================
-    # NEW: Apply Event Impact Penalty/Adjustment
-    # ============================================================
+
+    event_penalty = 0.0
     if high_impact_events_coming >= 2:
         event_penalty = 1.5
         factor_details.append(f"⚠️ {high_impact_events_coming} high-impact events coming - REDUCE SIZE")
     elif high_impact_events_coming >= 1:
         event_penalty = 0.8
-        factor_details.append(f"⚠️ High-impact event coming - CAUTION")
-    else:
-        event_penalty = 0
-    
-    # Check if earnings are near
+        factor_details.append("⚠️ High-impact event coming - CAUTION")
     if upcoming_earnings and upcoming_earnings.get('days_until', 99) <= 7:
         event_penalty += 1.0
         factor_details.append(f"⚠️ EARNINGS in {upcoming_earnings['days_until']} days - IV PREMIUM EXPENSIVE")
-    
-    # Apply event penalty to net score
+
     net_score = bullish_score - bearish_score - event_penalty
-    
-    # --- Determine Thresholds Based on Regime ---
-    if regime == "optimal":
-        buy_threshold = 1.5
-        strong_buy_threshold = 3.5
-    elif regime == "low_vol":
-        buy_threshold = 1.0
-        strong_buy_threshold = 3.0
-    elif regime == "elevated":
-        buy_threshold = 2.5
-        strong_buy_threshold = 4.5
-    else:  # high_vol
-        buy_threshold = 3.5
-        strong_buy_threshold = 5.5
-    
-    # ============================================================
-    # Entry Zone Calculation (with event adjustment)
-    # ============================================================
+
+    # Entry Zone
     if rsi < 30:
-        entry_zone_low = price * 0.97
-        entry_zone_high = price * 1.02
+        entry_zone_low, entry_zone_high = price * 0.97, price * 1.02
     elif rsi < 40:
-        entry_zone_low = price * 0.92
-        entry_zone_high = price * 0.97
+        entry_zone_low, entry_zone_high = price * 0.92, price * 0.97
     elif ema_status in ["Bearish Separation", "bearish"]:
-        entry_zone_low = price * 0.88
-        entry_zone_high = price * 0.94
+        entry_zone_low, entry_zone_high = price * 0.88, price * 0.94
     else:
-        entry_zone_low = price * 0.95
-        entry_zone_high = price * 0.98
-    
-    # Event adjustment: If high impact events coming, wait for bigger pullback
+        entry_zone_low, entry_zone_high = price * 0.95, price * 0.98
+
     if high_impact_events_coming >= 1:
-        entry_zone_low = entry_zone_low * 0.97
-        entry_zone_high = entry_zone_high * 0.98
-    
-    # ============================================================
-    # Stop Loss (wider for events)
-    # ============================================================
-    if beta > 1.5:
-        stop_pct = 0.18
-    elif beta > 1.2:
-        stop_pct = 0.12
-    else:
-        stop_pct = 0.08
-    
+        entry_zone_low *= 0.97
+        entry_zone_high *= 0.98
+
+    # Stop Loss
+    stop_pct = 0.18 if beta > 1.5 else (0.12 if beta > 1.2 else 0.08)
     if high_impact_events_coming >= 1:
         stop_pct += 0.03
-    
     stop_loss = price * (1 - stop_pct)
-    
-    # ============================================================
-    # Dynamic Target Calculation
-    # ============================================================
-    atr_target = atr_pct * 1.2
-    
-    if rsi < 30:
-        rsi_adjustment = 2.0
-    elif rsi < 40:
-        rsi_adjustment = 1.5
-    elif rsi < 50:
-        rsi_adjustment = 1.0
-    else:
-        rsi_adjustment = 0.8
-    
-    if iv_hv_spread < -10:
-        spread_boost = 1.5
-    elif iv_hv_spread < -5:
-        spread_boost = 1.2
-    elif iv_hv_spread > 10:
-        spread_boost = 0.8
-    else:
-        spread_boost = 1.0
-    
-    if beta > 1.5:
-        beta_boost = 1.4
-    elif beta > 1.2:
-        beta_boost = 1.2
-    elif beta < 0.8:
-        beta_boost = 0.7
-    else:
-        beta_boost = 1.0
-    
-    if vix < 12:
-        regime_boost = 0.7
-    elif vix < 20:
-        regime_boost = 1.0
-    elif vix < 25:
-        regime_boost = 1.2
-    else:
-        regime_boost = 0.9
-    
-    if ema_status in ["Bullish Cross", "bullish"]:
-        trend_boost = 1.1
-    elif ema_status in ["Bearish Separation", "bearish"]:
-        trend_boost = 0.9
-    else:
-        trend_boost = 1.0
-    
-    if bollinger_pos < 20:
-        bollinger_boost = 1.2
-    elif bollinger_pos > 80:
-        bollinger_boost = 0.8
-    else:
-        bollinger_boost = 1.0
-    
-    if high_impact_events_coming >= 1:
-        event_target_boost = 1.15
-    else:
-        event_target_boost = 1.0
-    
-    target_pct = (atr_target * rsi_adjustment * spread_boost * beta_boost * 
-                  regime_boost * trend_boost * bollinger_boost * event_target_boost)
-    
-    target_pct = max(3.0, min(25.0, target_pct))
-    target_pct = round(target_pct, 1)
-    target_price = price * (1 + target_pct / 100)
-    
-    # ============================================================
-    # Position Size (with event adjustment)
-    # ============================================================
-    if beta > 1.5:
-        position_size = "Quarter (25%)"
-        position_emoji = "🟡"
-    elif beta > 1.2:
-        position_size = "Half (50%)"
-        position_emoji = "🟢"
-    elif bearish_score >= 2.0:
-        position_size = "Half (50%)"
-        position_emoji = "🟢"
-    else:
-        position_size = "Full (100%)"
-        position_emoji = "🟢"
-    
-    if high_impact_events_coming >= 2:
-        position_size = "Quarter (25%) - HIGH EVENT RISK"
-        position_emoji = "🔴"
-    elif high_impact_events_coming >= 1:
-        if "Full" in position_size:
-            position_size = "Half (50%) - EVENT CAUTION"
-            position_emoji = "🟡"
-    
-    # ============================================================
-    # Determine Recommendation (with event consideration)
-    # ============================================================
+
+    # Opt-in BOUNCE_BUY classifier
+    relief_match = (
+        (rsi < cfg.bounce_rsi_max and bollinger_pos < cfg.bounce_bb_max)
+        or (rsi < cfg.bounce_alt_rsi_max and bollinger_pos < cfg.bounce_alt_bb_max)
+    )
+    signal_type = "TREND"
+
     if strong_bullish >= 2 and net_score >= strong_buy_threshold:
-        recommendation = "🟢 STRONG BUY"
-        rec_color = "green"
+        recommendation, rec_color = "🟢 STRONG BUY", "green"
         summary = f"Multiple strong bullish signals + {regime_desc}"
-        if high_impact_events_coming >= 1:
-            summary += " - CAUTION: Events ahead, consider scaling in"
-        else:
-            summary += " - EXCELLENT entry opportunity"
         confidence = min(95, 75 + (strong_bullish * 8) + (net_score * 3))
-    
     elif net_score >= buy_threshold and strong_bullish >= 1:
-        recommendation = "🟢 BUY"
-        rec_color = "green"
+        recommendation, rec_color = "🟢 BUY", "green"
         summary = f"Favorable conditions in {regime_desc}"
-        if high_impact_events_coming >= 1:
-            summary += " - EVENTS AHEAD: Use limit orders, not market"
-        else:
-            summary += " - consider entry"
         confidence = min(90, 60 + (strong_bullish * 8) + (net_score * 2))
-    
+    elif cfg.enable_bounce_buy and relief_match:
+        recommendation, rec_color = "🟡 BOUNCE_BUY", "orange"
+        signal_type = "BOUNCE"
+        summary = f"Opt-in relief bounce (RSI {rsi:.1f}, BB%B {bollinger_pos:.0f}%) + {regime_desc}"
+        confidence = 68
     elif net_score >= buy_threshold - 0.5:
-        recommendation = "🟡 LEANING BUY - WAIT"
-        rec_color = "orange"
+        recommendation, rec_color = "🟡 LEANING BUY - WAIT", "orange"
         summary = "Conditions are improving, wait for confirmation"
-        if high_impact_events_coming >= 1:
-            summary += " - Events make timing critical"
         confidence = min(75, 50 + (net_score * 8))
-    
     elif strong_bullish == 0 and strong_bearish == 0 and abs(net_score) < 1:
-        recommendation = "🟡 NEUTRAL - MONITOR"
-        rec_color = "orange"
+        recommendation, rec_color = "🟡 NEUTRAL - MONITOR", "orange"
         summary = "Mixed signals - monitor for clearer direction"
         confidence = 50
-    
     elif strong_bearish >= 2 and net_score < -1:
-        recommendation = "🔴 AVOID"
-        rec_color = "red"
+        recommendation, rec_color = "🔴 AVOID", "red"
         summary = f"Strong bearish signals in {regime_desc} - stay away"
-        if high_impact_events_coming >= 1:
-            summary += " - Events could amplify downside"
         confidence = min(80, 50 + (strong_bearish * 10))
-    
     else:
-        recommendation = "🟡 WAIT FOR BETTER ENTRY"
-        rec_color = "orange"
+        recommendation, rec_color = "🟡 WAIT FOR BETTER ENTRY", "orange"
         summary = f"Not enough bullish confirmation in {regime_desc}"
-        if high_impact_events_coming >= 1:
-            summary += " - Wait for event uncertainty to clear"
-        else:
-            summary += " - wait for better entry"
         confidence = max(35, 45 + (net_score * 4))
-    
+
     if high_impact_events_coming >= 1 and "BUY" in recommendation:
         summary += " - Scale in gradually (50% now, 50% after events)"
-    
+
+    # Dynamic Target (0.75x multiplier applied to BOUNCE_BUY)
+    rsi_adj = 2.0 if rsi < 30 else (1.5 if rsi < 40 else (1.0 if rsi < 50 else 0.8))
+    spread_boost = 1.5 if iv_hv_spread < -10 else (1.2 if iv_hv_spread < -5 else (0.8 if iv_hv_spread > 10 else 1.0))
+    beta_boost = 1.4 if beta > 1.5 else (1.2 if beta > 1.2 else (0.7 if beta < 0.8 else 1.0))
+    regime_boost = 0.7 if vix < 12 else (1.0 if vix < 20 else (1.2 if vix < 25 else 0.9))
+    trend_boost = 1.1 if ema_status in ["Bullish Cross", "bullish"] else (0.9 if ema_status in ["Bearish Separation", "bearish"] else 1.0)
+    bb_boost = 1.2 if bollinger_pos < 20 else (0.8 if bollinger_pos > 80 else 1.0)
+    event_target_boost = 1.15 if high_impact_events_coming >= 1 else 1.0
+    bounce_mult = cfg.bounce_target_mult if signal_type == "BOUNCE" else 1.0
+
+    target_pct = (
+        (atr_pct * 1.2)
+        * rsi_adj
+        * spread_boost
+        * beta_boost
+        * regime_boost
+        * trend_boost
+        * bb_boost
+        * event_target_boost
+        * bounce_mult
+    )
+    target_pct = round(max(3.0, min(25.0, target_pct)), 1)
+    target_price = price * (1 + target_pct / 100)
+
+    # $1,000 weekly sizing
+    base_alloc = cfg.weekly_budget / max(1, cfg.max_positions_per_week)
+    if signal_type == "BOUNCE":
+        alloc_usd = base_alloc * cfg.bounce_size_mult
+        position_size, position_emoji = f"Half Bounce (${alloc_usd:.0f})", "🟡"
+    elif beta > 1.5:
+        alloc_usd = base_alloc * 0.50
+        position_size, position_emoji = f"Quarter/Reduced (${alloc_usd:.0f})", "🟡"
+    elif high_impact_events_coming >= 2:
+        alloc_usd = base_alloc * 0.50
+        position_size, position_emoji = f"Reduced Event Risk (${alloc_usd:.0f})", "🔴"
+    else:
+        alloc_usd = base_alloc
+        position_size, position_emoji = f"Full (${alloc_usd:.0f})", "🟢"
+
+    est_shares = int(alloc_usd // price) if price > 0 else 0
+
     return {
         'recommendation': recommendation,
         'rec_color': rec_color,
+        'signal_type': signal_type,
         'summary': summary,
         'confidence': min(round(confidence), 95),
         'entry_zone_low': round(entry_zone_low, 2),
@@ -2214,6 +2088,9 @@ def get_trading_recommendation(data):
         'target_percent': target_pct,
         'position_size': position_size,
         'position_emoji': position_emoji,
+        'alloc_usd': round(alloc_usd, 2),
+        'est_shares': est_shares,
+        'proxy_mode': cfg.proxy_mode,
         'bullish_score': bullish_score,
         'bearish_score': bearish_score,
         'net_score': net_score,
@@ -2224,8 +2101,10 @@ def get_trading_recommendation(data):
         'event_details': event_details,
         'high_impact_events': high_impact_events_coming,
         'earnings_event': earnings_event_details,
-        'event_impact_score': event_impact_score
+        'event_impact_score': event_impact_score,
     }
+
+
 # ========================
 # MAIN CONTENT - REORDERED TABS (Step 6)
 # ========================
@@ -2260,6 +2139,9 @@ with t_dashboard:
     weighted_verdict = "N/A"
     weighted_confidence = 0
     vix = 15
+
+    mode_label = "PROXY_MODE (Neutral sentiment/PCR defaults)" if cfg.proxy_mode else "LIVE_CATALYSTS"
+    st.caption(f"Run Mode: **{mode_label}** | BOUNCE_BUY: **{'ON' if cfg.enable_bounce_buy else 'OFF'}** | Exit alarms required before entry.")
     
     # Only show dashboard if ticker data is available
     if st.session_state.price and st.session_state.expiries:
@@ -2591,7 +2473,7 @@ with t_dashboard:
         }
         
         # --- Generate recommendation ---
-        decision = get_trading_recommendation(decision_data)
+        decision = get_trading_recommendation(decision_data, cfg)
         
         # --- Display Recommendation ---
         # Color mapping
@@ -2676,6 +2558,9 @@ with t_dashboard:
             
             st.divider()
             st.markdown(f"#### 📊 Position Size: {decision['position_emoji']} {decision['position_size']}")
+            col_a1, col_a2 = st.columns(2)
+            col_a1.metric("Planned Allocation", f"${decision['alloc_usd']:.0f}")
+            col_a2.metric("Est. Shares (at spot)", f"{decision['est_shares']}")
             
             # Risk warning for high beta
             if beta > 1.5:
