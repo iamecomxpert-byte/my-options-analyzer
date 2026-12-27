@@ -1,0 +1,33 @@
+name: Saturday Signals
+
+on:
+  schedule:
+    - cron: "0 14 * * 6"   # Saturdays at 14:00 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without writing to Google Sheets"
+        type: boolean
+        default: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install numpy pandas yfinance google-api-python-client google-auth google-api-core
+
+      - name: Run Saturday Signals
+        env:
+          SHEETS_SPREADSHEET_ID: ${{ secrets.SHEETS_SPREADSHEET_ID }}
+          GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: python saturday_signals.py
