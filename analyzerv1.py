@@ -2812,9 +2812,9 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         
         if current_expiry:
             strategy_configs = [
-                {"name": "🛡️ Conservative", "delta_min": 0.50, "delta_max": 0.60, "tab_index": 6, "tooltip": "Higher probability (50-60%), lower return, slower time to target"},
-                {"name": "⚡ Aggressive", "delta_min": 0.40, "delta_max": 0.49, "tab_index": 7, "tooltip": "Medium probability (40-49%), medium return, balanced risk/reward"},
-                {"name": "🎰 Speculative", "delta_min": 0.30, "delta_max": 0.39, "tab_index": 8, "tooltip": "Lower probability (30-39%), highest return potential, fastest time to target"}
+                {"name": "🛡️ Conservative", "delta_min": 0.50, "delta_max": 0.60, "tab_index": 1, "tooltip": "Higher probability (50-60%), lower return, slower time to target"},
+                {"name": "⚡ Aggressive", "delta_min": 0.40, "delta_max": 0.49, "tab_index": 1, "tooltip": "Medium probability (40-49%), medium return, balanced risk/reward"},
+                {"name": "🎰 Speculative", "delta_min": 0.30, "delta_max": 0.39, "tab_index": 1, "tooltip": "Lower probability (30-39%), highest return potential, fastest time to target"}
             ]
             
             table_data = []
@@ -2969,6 +2969,16 @@ with t_analysis:
     if st.session_state.price and st.session_state.expiries:
         S = st.session_state.price
         st.header(f"🔬 Analysis - {st.session_state.stock_name} ({st.session_state.current_ticker})")
+
+
+        selected_tier_tab = st.session_state.get("active_tab")
+        tier_labels = {
+            6: "🛡️ Conservative (0.50–0.60 Δ)",
+            7: "⚡ Aggressive (0.40–0.49 Δ)",
+            8: "🎰 Speculative (0.30–0.39 Δ)",
+        }
+        if selected_tier_tab in tier_labels:
+            st.info(f"Opened from Dashboard: **{tier_labels[selected_tier_tab]}** — select that sub-tab below.")
         
         col_p, col_t = st.columns(2)
         col_p.metric("Current Underlying Price", f"${S:.2f}")
