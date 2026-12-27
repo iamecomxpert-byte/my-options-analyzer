@@ -9,6 +9,12 @@ import yfinance as yf
 @dataclass
 class AnalyzerConfig:
     enable_bounce_buy: bool = False
+    bounce_rsi_max: float = 35.0
+    bounce_bb_max: float = 35.0
+    bounce_alt_rsi_max: float = 38.0
+    bounce_alt_bb_max: float = 25.0
+    bounce_target_mult: float = 0.75
+    bounce_size_mult: float = 0.50
     weekly_budget: float = 1000.0
     max_positions_per_week: int = 2
     proxy_mode: bool = True
