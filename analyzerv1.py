@@ -2250,6 +2250,12 @@ with t_dashboard:
         
         # --- Generate recommendation ---
         decision = get_trading_recommendation(decision_data, cfg)
+        import analysis_engine as _ae_dbg
+        with st.expander("DEBUG UI"):
+            st.write("engine_file:", getattr(_ae_dbg, "__file__", "unknown"))
+            st.write("cfg.proxy_mode:", cfg.proxy_mode)
+            st.write("decision_data:", decision_data)
+            st.write("decision:", decision)
         
         # --- Display Recommendation ---
         # Color mapping
@@ -3272,6 +3278,12 @@ with t_ai:
             }
 
             decision = get_trading_recommendation(decision_data, cfg)
+            import analysis_engine as _ae_dbg
+            with st.expander("DEBUG UI"):
+                st.write("engine_file:", getattr(_ae_dbg, "__file__", "unknown"))
+                st.write("cfg.proxy_mode:", cfg.proxy_mode)
+                st.write("decision_data:", decision_data)
+                st.write("decision:", decision)
 
             macro_context = f"""
 MACRO CONTEXT:
