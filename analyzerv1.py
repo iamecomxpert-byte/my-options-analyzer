@@ -554,31 +554,21 @@ def get_economic_events(days_ahead=15):
         return []
         
 def get_upcoming_earnings(ticker, days_ahead=10):
-    """
-    Get upcoming earnings date for a specific ticker
-    (Already exists as get_earnings_date, but we add more context)
-    """
     try:
-        stock = yf.Ticker(ticker)
-        calendar = stock.calendar
-        if not calendar.empty and 'Earnings Date' in calendar.index:
-            earnings_date = calendar.loc['Earnings Date']
-            if isinstance(earnings_date, pd.Series):
-                earnings_date = earnings_date.iloc[0]
-            if isinstance(earnings_date, (datetime, pd.Timestamp)):
-                earnings_date = earnings_date.date()
-                days_until = (earnings_date - datetime.now().date()).days
-                
-                if 0 <= days_until <= days_ahead:
-                    return {
-                        'date': earnings_date,
-                        'days_until': days_until,
-                        'event': 'Earnings Release',
-                        'impact': 'High',
-                        'ticker': ticker
-                    }
+        earnings_date = get_earnings_date(ticker)
+        if earnings_date is None:
+            return None
+        days_until = (earnings_date - datetime.now().date()).days
+        if 0 <= days_until <= days_ahead:
+            return {
+                'date': earnings_date,
+                'days_until': days_until,
+                'event': 'Earnings Release',
+                'impact': 'High',
+                'ticker': ticker,
+            }
         return None
-    except:
+    except Exception:
         return None
 
 def get_stock_news(ticker, limit=5):
@@ -848,15 +838,46 @@ def get_market_regime(vix):
 def get_earnings_date(ticker):
     try:
         stock = yf.Ticker(ticker)
-        calendar = stock.calendar
-        if not calendar.empty and 'Earnings Date' in calendar.index:
-            earnings_date = calendar.loc['Earnings Date']
-            if isinstance(earnings_date, pd.Series):
-                earnings_date = earnings_date.iloc[0]
-            if isinstance(earnings_date, (datetime, pd.Timestamp)):
-                return earnings_date.date()
-        return None
-    except:
+        cal = stock.calendar
+        raw_dates = None
+
+        if isinstance(cal, dict):
+            raw_dates = cal.get("Earnings Date")
+        elif cal is not None and not getattr(cal, "empty", True):
+            if "Earnings Date" in cal.index:
+                raw_dates = cal.loc["Earnings Date"]
+
+        candidates = []
+        if raw_dates is not None:
+            if isinstance(raw_dates, (list, tuple, pd.Series, np.ndarray, pd.Index)):
+                candidates.extend(list(raw_dates))
+            else:
+                candidates.append(raw_dates)
+
+        # Fallback to earnings_dates table if calendar is empty/missing
+        if not candidates:
+            ed = stock.get_earnings_dates(limit=8)
+            if ed is not None and not ed.empty:
+                today = datetime.now().date()
+                future_dates = [idx.date() for idx in ed.index if idx.date() >= today]
+                if future_dates:
+                    return min(future_dates)
+                return ed.index[0].date()
+
+        today = datetime.now().date()
+        parsed = []
+        for item in candidates:
+            if item is None or (isinstance(item, float) and np.isnan(item)):
+                continue
+            dt = pd.to_datetime(item, errors="coerce")
+            if pd.notna(dt):
+                parsed.append(dt.date())
+
+        if not parsed:
+            return None
+        future = [d for d in parsed if d >= today]
+        return min(future) if future else max(parsed)
+    except Exception:
         return None
 
 # ========================
