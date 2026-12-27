@@ -2856,7 +2856,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                 for col, header in zip(col_headers, headers):
                     col.markdown(f"**{header}**")
                 
-                for row in table_data:
+                for idx, row in enumerate(table_data):
                     cols = st.columns([1.5, 1.2, 0.8, 0.8, 0.8, 0.8, 0.8])
                     with cols[0]:
                         st.markdown(f"<span title='{row['tooltip']}'>{row['Strategy']}</span>", unsafe_allow_html=True)
@@ -2871,7 +2871,11 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                     with cols[5]:
                         st.write(row["Score"])
                     with cols[6]:
-                        if st.button(row["Action"], key=f"dashboard_strategy_{row['tab_index']}", use_container_width=True):
+                        if st.button(
+                            row["Action"],
+                            key=f"dashboard_strategy_{idx}_{row['tab_index']}",
+                            use_container_width=True,
+                        ):
                             st.session_state.active_tab = row["tab_index"]
                             st.rerun()
             else:
