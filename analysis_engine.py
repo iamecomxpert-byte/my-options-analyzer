@@ -71,14 +71,15 @@ def fetch_upcoming_earnings_date(ticker: str) -> dict | None:
     return None
 
 
-def fetch_options_metrics(ticker: str, spot_price: float) -> dict:
-    """Compute real ATM IV, PCR (put/call volume or OI), and IV-HV spread fallback."""
+def fetch_options_metrics(ticker: str, spot_price: float, hv20_pct: float = 0.0, expiry: str | None = None) -> dict:
+    """Single source for PCR, ATM IV, and IV/HV spread across UI and Saturday job."""
     t = yf.Ticker(ticker)
     try:
         exps = t.options
         if not exps:
             return {"pcr": 0.85, "iv_hv_spread": 0.0, "atm_iv": None}
-        chain = t.option_chain(exps[0])
+        target_expiry = expiry if (expiry and expiry in exps) else exps[0]
+        chain = t.option_chain(target_expiry)
         calls, puts = chain.calls, chain.puts
 
         call_vol = float(calls["volume"].fillna(0).sum())
@@ -96,7 +97,8 @@ def fetch_options_metrics(ticker: str, spot_price: float) -> dict:
             if not atm_row.empty and pd.notna(atm_row["impliedVolatility"].iloc[0])
             else None
         )
-        return {"pcr": pcr, "iv_hv_spread": 0.0, "atm_iv": atm_iv}
+        iv_hv_spread = round((atm_iv * 100.0) - hv20_pct, 2) if atm_iv is not None else 0.0
+        return {"pcr": pcr, "iv_hv_spread": iv_hv_spread, "atm_iv": atm_iv}
     except Exception:
         return {"pcr": 0.85, "iv_hv_spread": 0.0, "atm_iv": None}
 
@@ -155,9 +157,16 @@ def build_ticker_payload(ticker: str, spy_returns: pd.Series, vix: float) -> dic
     )
 
     ema_status = "Bullish Cross" if ema8.iloc[-1] > ema20.iloc[-1] else "Bearish Separation"
-    opt = fetch_options_metrics(ticker, price)
-    iv_hv_spread = round((opt["atm_iv"] * 100.0) - hv20_pct, 2) if opt["atm_iv"] is not None else 0.0
-
+    
+    opt = fetch_options_metrics(ticker, price, hv20_pct=hv20_pct) or {}
+    atm_iv = opt.get("atm_iv")
+    if "iv_hv_spread" in opt and opt["iv_hv_spread"] is not None:
+        iv_hv_spread = opt["iv_hv_spread"]
+    elif atm_iv is not None:
+        iv_hv_spread = round((atm_iv * 100.0) - hv20_pct, 2)
+    else:
+        iv_hv_spread = 0.0
+    
     if ema_status == "Bullish Cross" and rsi >= 40:
         market_verdict, market_confidence = "✅ BUY", 70.0
     else:
