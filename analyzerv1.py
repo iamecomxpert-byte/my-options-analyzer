@@ -1956,42 +1956,45 @@ with t_dashboard:
         else:
             current_iv = 0.35
         
-        iv_hv_spread, _ = calculate_iv_hv_spread(current_iv, hv_val)
-        
-        earnings_date = get_earnings_date(st.session_state.current_ticker)
-        if earnings_date:
-            days_to_earnings = (earnings_date - datetime.now().date()).days
-        else:
-            days_to_earnings = None
-        
-        beta, _ = calculate_beta(st.session_state.current_ticker)
+        # --- Unified PCR & IV/HV spread from analysis_engine ---
         try:
-            if current_expiry:
-                calls_df, puts_df = get_cached_option_chain(st.session_state.current_ticker, current_expiry)
-                if calls_df is not None and not calls_df.empty:
-                    skew, _ = calculate_skew(calls_df, puts_df if puts_df is not None else pd.DataFrame(), S)
-                else:
-                    skew = 0
+            from analysis_engine import fetch_options_metrics as _ae_fetch_options_metrics
+            _opt_metrics = _ae_fetch_options_metrics(
+                st.session_state.current_ticker,
+                S,
+                hv20_pct=hv_val,
+                expiry=current_expiry,
+            ) or {}
+        except Exception:
+            _opt_metrics = {}
+
+        if _opt_metrics.get("atm_iv") is not None:
+            current_iv = float(_opt_metrics["atm_iv"])
+        elif current_expiry:
+            calls_df, _ = get_cached_option_chain(st.session_state.current_ticker, current_expiry)
+            if calls_df is not None and not calls_df.empty:
+                atm_idx = (calls_df['strike'] - S).abs().argsort()[:1]
+                current_iv = float(calls_df.iloc[atm_idx]['impliedVolatility'].iloc[0]) if not calls_df.empty else 0.35
             else:
-                skew = 0
-        except:
-            skew = 0
-        
-        # --- GET TECHNICALS (DEFINES 'curr' and 'ema_status') ---
-        curr, prev = get_technicals(hist_data)
-        ema_status = "Bullish Cross" if curr['ema8'] > curr['ema20'] else "Bearish Separation"
-        term_structure = "Neutral"  # Default, or get from calculate_term_structure()
-        
-        # --- GET PUT/CALL RATIO ---
-        pc_ratio = 0.5
-        try:
-            pc_ratio, pc_sentiment, pc_interpretation, call_vol, put_vol = calculate_put_call_ratio(
-                st.session_state.current_ticker, current_expiry
-            )
-            if pc_ratio is None:
-                pc_ratio = 0.5
-        except:
+                current_iv = 0.35
+        else:
+            current_iv = 0.35
+
+        if "iv_hv_spread" in _opt_metrics and _opt_metrics["iv_hv_spread"] is not None:
+            iv_hv_spread = float(_opt_metrics["iv_hv_spread"])
+        else:
+            iv_hv_spread, _ = calculate_iv_hv_spread(current_iv, hv_val)
+
+        if "pcr" in _opt_metrics and _opt_metrics["pcr"] is not None:
+            pc_ratio = float(_opt_metrics["pcr"])
+        else:
             pc_ratio = 0.5
+            try:
+                _pcr_val, _, _, _, _ = calculate_put_call_ratio(st.session_state.current_ticker, current_expiry)
+                if _pcr_val is not None:
+                    pc_ratio = float(_pcr_val)
+            except Exception:
+                pc_ratio = 0.5
 
         # ============================================================
         # MARKET CONTEXT SECTION
@@ -3216,36 +3219,45 @@ with t_ai:
             else:
                 current_iv = 0.35
 
-            iv_hv_spread, _ = calculate_iv_hv_spread(current_iv, hv_val)
-
-            earnings_date = get_earnings_date(ticker)
-            days_to_earnings = (earnings_date - datetime.now().date()).days if earnings_date else None
-
-            beta, _ = calculate_beta(ticker)
-
+            # --- Unified PCR & IV/HV spread from analysis_engine ---
             try:
-                if current_expiry:
-                    calls_df, puts_df = get_cached_option_chain(ticker, current_expiry)
-                    if calls_df is not None and not calls_df.empty:
-                        skew, _ = calculate_skew(calls_df, puts_df if puts_df is not None else pd.DataFrame(), S)
-                    else:
-                        skew = 0
+                from analysis_engine import fetch_options_metrics as _ae_fetch_options_metrics
+                _opt_metrics = _ae_fetch_options_metrics(
+                    st.session_state.current_ticker,
+                    S,
+                    hv20_pct=hv_val,
+                    expiry=current_expiry,
+                ) or {}
+            except Exception:
+                _opt_metrics = {}
+    
+            if _opt_metrics.get("atm_iv") is not None:
+                current_iv = float(_opt_metrics["atm_iv"])
+            elif current_expiry:
+                calls_df, _ = get_cached_option_chain(st.session_state.current_ticker, current_expiry)
+                if calls_df is not None and not calls_df.empty:
+                    atm_idx = (calls_df['strike'] - S).abs().argsort()[:1]
+                    current_iv = float(calls_df.iloc[atm_idx]['impliedVolatility'].iloc[0]) if not calls_df.empty else 0.35
                 else:
-                    skew = 0
-            except:
-                skew = 0
-
-            curr, prev = get_technicals(hist_data)
-            ema_status = "Bullish Cross" if curr['ema8'] > curr['ema20'] else "Bearish Separation"
-            term_structure = "Neutral"
-
-            pc_ratio = 0.5
-            try:
-                pc_ratio, pc_sentiment, pc_interpretation, call_vol, put_vol = calculate_put_call_ratio(ticker, current_expiry)
-                if pc_ratio is None:
-                    pc_ratio = 0.5
-            except:
+                    current_iv = 0.35
+            else:
+                current_iv = 0.35
+    
+            if "iv_hv_spread" in _opt_metrics and _opt_metrics["iv_hv_spread"] is not None:
+                iv_hv_spread = float(_opt_metrics["iv_hv_spread"])
+            else:
+                iv_hv_spread, _ = calculate_iv_hv_spread(current_iv, hv_val)
+    
+            if "pcr" in _opt_metrics and _opt_metrics["pcr"] is not None:
+                pc_ratio = float(_opt_metrics["pcr"])
+            else:
                 pc_ratio = 0.5
+                try:
+                    _pcr_val, _, _, _, _ = calculate_put_call_ratio(st.session_state.current_ticker, current_expiry)
+                    if _pcr_val is not None:
+                        pc_ratio = float(_pcr_val)
+                except Exception:
+                    pc_ratio = 0.5
 
             sentiment_data = getattr(st.session_state, 'current_sentiment', None)
             sentiment_score = sentiment_data.get('sentiment_score', 0) if sentiment_data else 0
