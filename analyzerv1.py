@@ -31,6 +31,15 @@ except ImportError:
         proxy_mode: bool = True
         require_exit_alarms: bool = True
 
+from dataclasses import fields
+
+def build_analyzer_config(**kwargs) -> AnalyzerConfig:
+    try:
+        valid_keys = {f.name for f in fields(AnalyzerConfig)}
+        filtered = {k: v for k, v in kwargs.items() if k in valid_keys}
+        return AnalyzerConfig(**filtered)
+    except TypeError:
+        return AnalyzerConfig()
 
 # --- SIMPLE CACHE FOR AI RESPONSES ---
 class SimpleCache:
@@ -1634,7 +1643,7 @@ with st.sidebar:
     bounce_size_mult = st.slider("BOUNCE Size Mult", 0.25, 1.00, 0.50, step=0.05)
 
     has_live_sentiment = st.session_state.current_sentiment is not None
-    cfg = AnalyzerConfig(
+    cfg = build_analyzer_config(
         enable_bounce_buy=enable_bounce_buy,
         bounce_target_mult=bounce_target_mult,
         bounce_size_mult=bounce_size_mult,
