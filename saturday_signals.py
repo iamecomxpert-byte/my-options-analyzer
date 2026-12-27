@@ -184,6 +184,22 @@ def fetch_metrics(ticker: str, spy_returns: pd.Series) -> dict | None:
     }
 
 
+def _suitability_key(
+    signal: str,
+    confidence: float,
+    beta: float,
+    entry_low: float | None,
+    stop_loss: float | None,
+):
+    signal_rank = {"BUY": 0, "WATCH": 1, "SELL": 2}.get(signal, 3)
+    broken_stop = (
+        1
+        if (entry_low is not None and stop_loss is not None and stop_loss >= entry_low)
+        else 0
+    )
+    return (signal_rank, broken_stop, -confidence, abs(beta - 1.2))
+
+
 def build_rows(watchlist: list[dict], cfg, rec_fn) -> list[list]:
     now = datetime.now(timezone.utc)
     run_date = now.strftime("%Y-%m-%d")
@@ -200,7 +216,7 @@ def build_rows(watchlist: list[dict], cfg, rec_fn) -> list[list]:
         else pd.Series(dtype=float)
     )
 
-    rows = []
+    candidates = []
     for item in watchlist:
         ticker = item["ticker"]
         metrics = fetch_metrics(ticker, spy_rets)
@@ -227,28 +243,75 @@ def build_rows(watchlist: list[dict], cfg, rec_fn) -> list[list]:
         else:
             signal = "WATCH"
 
-        alloc_usd = float(rec.get("alloc_usd", 0.0) or 0.0)
+        raw_alloc = float(rec.get("alloc_usd", 0.0) or 0.0)
         if item["max_alloc"] is not None:
-            alloc_usd = min(alloc_usd, item["max_alloc"])
+            raw_alloc = min(raw_alloc, item["max_alloc"])
+
+        entry_low_raw = rec.get("entry_zone_low")
+        stop_loss_raw = rec.get("stop_loss")
+        entry_low = float(entry_low_raw) if entry_low_raw not in ("", None) else None
+        stop_loss = float(stop_loss_raw) if stop_loss_raw not in ("", None) else None
+
+        confidence = float(rec.get("confidence") or 0.0)
+        beta = float(metrics.get("beta") or 1.0)
 
         note_parts = [
             f"{rec_text} (conf {rec.get('confidence', 'n/a')}%, beta {metrics['beta']})"
         ]
+        if entry_low is not None and stop_loss is not None and stop_loss >= entry_low:
+            note_parts.append("STOP_CHECK")
         if item["notes"]:
             note_parts.append(item["notes"])
 
+        candidates.append(
+            {
+                "sort_key": _suitability_key(
+                    signal, confidence, beta, entry_low, stop_loss
+                ),
+                "ticker": ticker,
+                "signal": signal,
+                "signal_type": rec.get("signal_type", ""),
+                "entry_zone_low": rec.get("entry_zone_low", ""),
+                "entry_zone_high": rec.get("entry_zone_high", ""),
+                "target_price": rec.get("target_price", ""),
+                "stop_loss": rec.get("stop_loss", ""),
+                "raw_alloc": max(raw_alloc, 0.0),
+                "note_parts": note_parts,
+            }
+        )
+
+    candidates.sort(key=lambda c: c["sort_key"])
+
+    remaining_budget = float(getattr(cfg, "weekly_budget", 1000.0) or 1000.0)
+    max_positions = int(getattr(cfg, "max_positions_per_week", 2) or 2)
+    funded_positions = 0
+
+    rows = []
+    for rank, c in enumerate(candidates, start=1):
+        if (
+            c["signal"] == "BUY"
+            and remaining_budget > 0
+            and funded_positions < max_positions
+        ):
+            alloc_usd = round(min(c["raw_alloc"], remaining_budget), 2)
+            remaining_budget = round(remaining_budget - alloc_usd, 2)
+            funded_positions += 1
+        else:
+            alloc_usd = 0.0
+
+        notes = f"Rank #{rank} | " + " | ".join(c["note_parts"])
         rows.append(
             [
                 run_date,
                 week_of,
-                ticker,
-                signal,
-                rec.get("signal_type", ""),
-                rec.get("entry_zone_low", ""),
-                rec.get("entry_zone_high", ""),
-                rec.get("target_price", ""),
-                rec.get("stop_loss", ""),
-                round(alloc_usd, 2),
+                c["ticker"],
+                c["signal"],
+                c["signal_type"],
+                c["entry_zone_low"],
+                c["entry_zone_high"],
+                c["target_price"],
+                c["stop_loss"],
+                alloc_usd,
                 "NO",          # Filled
                 "",            # Actual_Entry
                 "",            # Actual_Exit
@@ -256,7 +319,7 @@ def build_rows(watchlist: list[dict], cfg, rec_fn) -> list[list]:
                 "",            # Net_Pct
                 "",            # Net_USD
                 "NO",          # Alarm_Set
-                " | ".join(note_parts),
+                notes,
             ]
         )
 
@@ -326,8 +389,11 @@ def main():
 
     rows = build_rows(watchlist, cfg, get_trading_recommendation)
     if dry_run:
-        print(f"DRY_RUN enabled: generated {len(rows)} rows (not writing to Sheet).")
-        for r in rows[:3]:
+        total_alloc = sum(float(r[9] or 0.0) for r in rows)
+        print(
+            f"DRY_RUN enabled: generated {len(rows)} rows (total Alloc_USD=${total_alloc:.2f})."
+        )
+        for r in rows[:5]:
             print(r)
         return
 
