@@ -175,6 +175,9 @@ def build_rows(watchlist: list[dict], cfg: AnalyzerConfig) -> list[list]:
             continue
 
         payload, rec = result
+        if ticker == "AAPL":
+            print("DEBUG_SAT_PAYLOAD:", payload)
+            print("DEBUG_SAT_REC:", rec)
         rec_text = str(rec.get("recommendation", ""))
         signal = str(rec.get("signal_bucket") or (
             "BUY" if "BUY" in rec_text
