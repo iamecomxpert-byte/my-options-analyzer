@@ -12,7 +12,7 @@ from analysis_engine import BUY_WIN_RATE, evaluate_ticker, fetch_market_context,
 from trade_log import to_date, to_number
 
 DEFAULT_TICKERS = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "PLTR"]
-MAX_TICKERS = 40
+MAX_TYPED = 100  # a limit for typed text only; the Watchlist sheet is always checked in full
 MAX_REASONS = 2
 SETUP_NAMES = {"TREND": "Trend", "DIP": "Dip"}
 
@@ -20,7 +20,7 @@ SETUP_NAMES = {"TREND": "Trend", "DIP": "Dip"}
 def clean_tickers(text: str) -> list[str]:
     """Turn typed text into a list of tickers without repeats."""
     found = re.findall(r"[A-Z0-9][A-Z0-9.\-^=]*", str(text).upper())
-    return list(dict.fromkeys(found))[:MAX_TICKERS]
+    return list(dict.fromkeys(found))
 
 
 def _records(values: list[list[str]]):
@@ -42,7 +42,7 @@ def parse_watchlist(values: list[list[str]]) -> list[dict]:
                 "stop": to_number(cell("Active_Stop")),
                 "target": to_number(cell("Active_Target")),
             })
-    return list(stocks.values())[:MAX_TICKERS]
+    return list(stocks.values())
 
 
 def parse_week_usage(values: list[list[str]], today: date) -> tuple[float, int, set]:
@@ -65,11 +65,6 @@ def parse_week_usage(values: list[list[str]], today: date) -> tuple[float, int, 
     return dollars, trades, open_tickers
 
 
-def options_missing(payload: dict) -> bool:
-    """True when the engine used its stand-in values because option prices did not load."""
-    return payload.get("pcr") == 0.85 and not payload.get("iv_hv_spread") and not payload.get("skew_pct")
-
-
 def evaluate_list(stocks: list[dict], cfg) -> list[dict]:
     """Get today's decision for each stock. "rec" is None when a stock can't be checked."""
     spy_returns, vix = fetch_market_context()
@@ -80,10 +75,10 @@ def evaluate_list(stocks: list[dict], cfg) -> list[dict]:
             if attempt:
                 time.sleep(1)
             try:
-                result = evaluate_ticker(stock["ticker"], cfg, spy_returns, vix) or result
+                result = evaluate_ticker(stock["ticker"], cfg, spy_returns, vix)
             except Exception:
                 pass
-            if result and not options_missing(result["payload"]) and result["payload"].get("upcoming_earnings"):
+            if result:
                 break
         return {**stock, **(result or {"payload": None, "rec": None})}
 
@@ -163,7 +158,7 @@ def build_rows(evaluations: list[dict], cfg, spent: float = 0.0, trades: int = 0
             else:
                 rank, label = {"ALMOST": (4, "🟡 ALMOST READY"), "SELL": (6, "🔴 AVOID")}.get(bucket, (5, "🟡 WAIT"))
                 row.update(rank=rank, label=label, note=holding_back(rec))
-            if options_missing(item["payload"]):
+            if not rec.get("options_loaded", True):
                 row["note"] += " (Option prices didn't load, so the score is incomplete.)"
         row.update(
             ticker=item["ticker"], score=score,

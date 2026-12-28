@@ -144,7 +144,8 @@ def build_summary(rec: dict, price, market: dict, saturday: dict | None = None,
             notes.append(f"If neither the stop nor the target is reached, close it after {int(rec['max_hold_days'])} trading days.")
         earnings_days = rec.get("earnings_days_until")
         if earnings_days is None:
-            notes.append("No earnings date was found. Check it yourself before buying.")
+            if "earnings date" not in reason:  # the engine's reason normally says it already
+                notes.append("No earnings date was found. Check it yourself before buying.")
         elif 0 <= earnings_days <= EARNINGS_WARNING_DAYS:
             notes.append(f"Earnings are {'today' if earnings_days == 0 else f'in {earnings_days} day' + ('s' if earnings_days != 1 else '')}. The price can jump past your stop.")
         if not market_all_buy:
