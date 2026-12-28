@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 from analysis_engine import BUY_WIN_RATE, evaluate_ticker, fetch_market_context, select_daily_list
-from trade_log import to_date, to_number
+from trade_log import is_option, to_date, to_number
 
 DEFAULT_TICKERS = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "PLTR"]
 MAX_TYPED = 100  # a limit for typed text only; the Watchlist sheet is always checked in full
@@ -46,7 +46,7 @@ def parse_watchlist(values: list[list[str]]) -> list[dict]:
 
 
 def parse_week_usage(values: list[list[str]], today: date) -> tuple[float, int, set]:
-    """Dollars and trades entered since Monday, and stocks with an open trade.
+    """Dollars and stock trades since Monday, and stocks with an open trade. Options don't count.
 
     This gives the same answer as trade_log.week_usage, which can add columns to the sheet.
     The dashboard must never change the sheet, so it works from rows that were only read.
@@ -54,7 +54,7 @@ def parse_week_usage(values: list[list[str]], today: date) -> tuple[float, int, 
     monday = today - timedelta(days=today.weekday())
     dollars, trades, open_tickers = 0.0, 0, set()
     for cell in _records(values):
-        if cell("Traded").upper() != "YES":
+        if cell("Traded").upper() != "YES" or is_option(cell("Instrument")):
             continue
         if not cell("Exit_Date") and not cell("Exit_Price"):
             open_tickers.add(cell("Ticker").upper())

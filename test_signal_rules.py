@@ -214,7 +214,7 @@ NAMES = ["T1", "T2", "ALM", "DIP", "AVO", "BAD"]
 
 
 class DailyEmail(unittest.TestCase):
-    def run_tracker(self, week_usage):
+    def run_tracker(self, week_usage, options=()):
         header = ["Ticker", "Active (Yes/No)", "Status", "Last_Signal", "Last_Alert_Date", "Active_Stop", "Active_Target"]
         sheet = FakeSheet(
             [header, ["OWN", "YES", "ENTERED", "", "", "60", "90"]]
@@ -229,6 +229,7 @@ class DailyEmail(unittest.TestCase):
              mock.patch.object(log, "record_signals", lambda _, rows, source: recorded.extend(rows)), \
              mock.patch.object(log, "overdue_trades", lambda *_: [("SLOW", date(2026, 9, 1), 84)]), \
              mock.patch.object(log, "week_usage", week_usage), \
+             mock.patch.object(log, "options_to_sell", lambda *_: options), \
              mock.patch.object(daily_tracker, "send_summary_email", lambda *a: sent.append(a)):
             daily_tracker.main()
         subject, _, text = sent[0]
@@ -251,6 +252,15 @@ class DailyEmail(unittest.TestCase):
         self.assertIn("ALM — 🟡 ALMOST READY", text.split("ALMOST READY:")[1])
         self.assertIn("BAD [WATCH] — No signal data", text)
         self.assertIn((3, 3, "WATCH"), sheet.updates)  # T1 fell off the shortlist
+
+    def test_option_reminders(self):
+        subject, text, _, _, _ = self.run_tracker(lambda *_: (0.0, 0, set()), [
+            ("GONE", date(2027, 1, 1), -3), ("SOON", date(2027, 1, 15), 11), ("BLANK", None, None),
+        ])
+        self.assertIn("4 EXIT", subject)
+        self.assertIn("GONE: OPTION EXPIRED on 2027-01-01", text)
+        self.assertIn("SOON: SELL OPTION, it expires on 2027-01-15 (11 days left)", text)
+        self.assertIn("BLANK option: no Option_Expiry", text)
 
     def test_week_already_used(self):
         subject, _, buys, _, _ = self.run_tracker(lambda *_: (480.0, 2, set()))
@@ -285,33 +295,56 @@ class SaturdayEmail(unittest.TestCase):
 
 class TradeLog(unittest.TestCase):
     def test_only_open_trades_past_the_limit(self):
-        header = ["Ticker", "Setup_Type", "Traded", "Entry_Date", "Exit_Date", "Exit_Price"]
+        header = ["Ticker", "Setup_Type", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Instrument"]
         rows = [
             header,
-            ["OLD", "TREND", "Yes", "2026-11-02", "", ""],      # 40 weekdays before 28 December
+            ["OLD", "TREND", "Yes", "2026-11-02", "", "", "Stock"],      # 40 weekdays before 28 December
             ["NEW", "TREND", "Yes", "2026-11-03", "", ""],
             ["DIP", "DIP", "Yes", "2026-11-02", "", ""],
             ["DONE", "TREND", "Yes", "2026-06-01", "2026-07-01", 10],
             ["SKIP", "TREND", "No", "2026-06-01", "", ""],
+            ["OPT", "TREND", "Yes", "2026-06-01", "", "", "Call option"],
         ]
         ws = mock.Mock(get_all_values=lambda **_: rows)
         found = daily_tracker.trade_log.overdue_trades(mock.Mock(worksheet=lambda _: ws), date(2026, 12, 28), 40)
         self.assertEqual(found, [("OLD", date(2026, 11, 2), 40), ("DIP", date(2026, 11, 2), 40)])
 
     def test_week_usage(self):
-        names = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD"]
+        names = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD", "Instrument"]
         rows = [
             names,
-            ["A", "Yes", "2026-12-28", "", "", 240],                # Monday
+            ["A", "Yes", "2026-12-28", "", "", 240, "Stock"],                # Monday
             ["B", "Yes", "2026-12-29", "2026-12-30", 12, 250],      # closed, but still used the limit
             ["C", "Yes", "2026-12-27", "", "", 250],                # last week, still open
             ["D", "No", "2026-12-29", "", "", 250],
             ["E", "", "", "", "", ""],
+            ["F", "Yes", "2026-12-29", "", "", 3900, "Call option"],  # options are kept separate
         ]
         ws = mock.Mock(get_all_values=lambda **_: rows)
         log = daily_tracker.trade_log
         with mock.patch.object(log, "open_signals_tab", lambda _: (ws, {n: i for i, n in enumerate(names)})):
             self.assertEqual(log.week_usage(None, date(2026, 12, 30)), (490.0, 2, {"A", "C"}))
+
+
+class OptionExpiry(unittest.TestCase):
+    def test_only_open_options_near_expiry(self):
+        log = daily_tracker.trade_log
+        names = ["Ticker", *log.TRADE_COLUMNS]
+
+        def row(ticker, expiry, traded="Yes", instrument="Call option", exit_date=""):
+            cells = {"Ticker": ticker, "Traded": traded, "Instrument": instrument,
+                     "Exit_Date": exit_date, "Option_Expiry": expiry}
+            return [cells.get(n, "") for n in names]
+
+        rows = [
+            names, row("BLANK", ""), row("EDGE", "2027-01-31"), row("LATER", "2027-02-01"), row("GONE", "2026-12-31"),
+            row("SOLD", "2027-01-15", exit_date="2027-01-01"), row("STOCK", "2027-01-15", instrument="Stock"),
+            row("NOT", "2027-01-15", traded="No"),
+        ]
+        ws = mock.Mock(get_all_values=lambda **_: rows)
+        with mock.patch.object(log, "open_signals_tab", lambda _: (ws, {n: i for i, n in enumerate(names)})):
+            found = log.options_to_sell(None, date(2027, 1, 1), 30)
+        self.assertEqual(found, [("GONE", date(2026, 12, 31), -1), ("EDGE", date(2027, 1, 31), 30), ("BLANK", None, None)])
 
 
 class FullPipeline(unittest.TestCase):

@@ -110,9 +110,10 @@ class Inputs(unittest.TestCase):
         self.assertEqual(len(dl.parse_watchlist(rows)), 150)
 
     def test_week_usage_reads_the_sheet_rows(self):
-        head = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD"]
+        head = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD", "Instrument"]
         rows = [head, ["A", "Yes", "2026-12-29", "", "", "$250.00"], ["B", "Yes", "2026-12-28", "2026-12-30", "5", "240"],
-                ["C", "Yes", "2026-12-24", "", "", "100"], ["D", "No", "2026-12-29", "", "", ""]]
+                ["C", "Yes", "2026-12-24", "", "", "100"], ["D", "No", "2026-12-29", "", "", ""],
+                ["E", "Yes", "2026-12-29", "", "", "$3,900.00", "Call option"]]
         self.assertEqual(dl.parse_week_usage(rows, date(2026, 12, 30)), (490.0, 2, {"A", "C"}))
         self.assertEqual(dl.parse_week_usage([], date(2026, 12, 30)), (0.0, 0, set()))
 
