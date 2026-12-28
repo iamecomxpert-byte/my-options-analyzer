@@ -285,28 +285,30 @@ class SaturdayEmail(unittest.TestCase):
 
 class TradeLog(unittest.TestCase):
     def test_only_open_trades_past_the_limit(self):
-        header = ["Ticker", "Setup_Type", "Traded", "Entry_Date", "Exit_Date", "Exit_Price"]
+        header = ["Ticker", "Setup_Type", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Instrument"]
         rows = [
             header,
-            ["OLD", "TREND", "Yes", "2026-11-02", "", ""],      # 40 weekdays before 28 December
+            ["OLD", "TREND", "Yes", "2026-11-02", "", "", "Stock"],      # 40 weekdays before 28 December
             ["NEW", "TREND", "Yes", "2026-11-03", "", ""],
             ["DIP", "DIP", "Yes", "2026-11-02", "", ""],
             ["DONE", "TREND", "Yes", "2026-06-01", "2026-07-01", 10],
             ["SKIP", "TREND", "No", "2026-06-01", "", ""],
+            ["OPT", "TREND", "Yes", "2026-06-01", "", "", "Call option"],
         ]
         ws = mock.Mock(get_all_values=lambda **_: rows)
         found = daily_tracker.trade_log.overdue_trades(mock.Mock(worksheet=lambda _: ws), date(2026, 12, 28), 40)
         self.assertEqual(found, [("OLD", date(2026, 11, 2), 40), ("DIP", date(2026, 11, 2), 40)])
 
     def test_week_usage(self):
-        names = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD"]
+        names = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD", "Instrument"]
         rows = [
             names,
-            ["A", "Yes", "2026-12-28", "", "", 240],                # Monday
+            ["A", "Yes", "2026-12-28", "", "", 240, "Stock"],                # Monday
             ["B", "Yes", "2026-12-29", "2026-12-30", 12, 250],      # closed, but still used the limit
             ["C", "Yes", "2026-12-27", "", "", 250],                # last week, still open
             ["D", "No", "2026-12-29", "", "", 250],
             ["E", "", "", "", "", ""],
+            ["F", "Yes", "2026-12-29", "", "", 3900, "Call option"],  # options are kept separate
         ]
         ws = mock.Mock(get_all_values=lambda **_: rows)
         log = daily_tracker.trade_log

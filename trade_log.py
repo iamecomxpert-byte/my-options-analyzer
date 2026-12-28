@@ -246,28 +246,20 @@ def record_signals(spreadsheet, signals, source):
     return added, refreshed, left_alone
 
 
-def invested_since(spreadsheet, first_day):
-    """Total dollars you put into trades entered on or after first_day."""
-    ws, col = open_signals_tab(spreadsheet)
-    total = 0.0
-    for row in ws.get_all_values(value_render_option="UNFORMATTED_VALUE")[1:]:
-        entered = to_date(_get_cell(row, col["Entry_Date"]))
-        invested = to_number(_get_cell(row, col["Invested_USD"]))
-        traded = str(_get_cell(row, col["Traded"])).strip().upper() == "YES"
-        if traded and invested is not None and entered and entered >= first_day:
-            total += invested
-    return total
+def is_option(instrument):
+    """Options are kept apart from the weekly limit and time limit, which are for stocks."""
+    return "OPTION" in str(instrument).upper()
 
 
 def overdue_trades(spreadsheet, today, max_days):
-    """Open BUY trades held for max_days weekdays or more, as (ticker, entry date, days)."""
+    """Open stock BUYs held for max_days weekdays or more, as (ticker, entry date, days)."""
     try:
         ws = spreadsheet.worksheet(SIGNALS_TAB)
     except gspread.WorksheetNotFound:
         return []
     rows = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
     headers = [str(h).strip() for h in rows[0]] if rows else []
-    needed = ("Ticker", "Setup_Type", "Traded", "Entry_Date", "Exit_Date", "Exit_Price")
+    needed = ("Ticker", "Setup_Type", "Traded", "Instrument", "Entry_Date", "Exit_Date", "Exit_Price")
     if any(name not in headers for name in needed):
         return []
     overdue = []
@@ -277,7 +269,7 @@ def overdue_trades(spreadsheet, today, max_days):
         is_open = cell["Exit_Date"] == "" and cell["Exit_Price"] == ""
         if (
             str(cell["Traded"]).strip().upper() != "YES" or cell["Setup_Type"] not in ("TREND", "DIP")
-            or not is_open or entered is None or entered > today
+            or is_option(cell["Instrument"]) or not is_open or entered is None or entered > today
         ):
             continue
         held = sum(1 for n in range((today - entered).days) if (entered + timedelta(days=n)).weekday() < 5)
@@ -287,12 +279,12 @@ def overdue_trades(spreadsheet, today, max_days):
 
 
 def week_usage(spreadsheet, today):
-    """Return (dollars, number of trades) entered since Monday, and the tickers with an open trade."""
+    """Return (dollars, number of stock trades) since Monday, and the tickers with an open one."""
     ws, col = open_signals_tab(spreadsheet)
     monday = today - timedelta(days=today.weekday())
     dollars, trades, open_tickers = 0.0, 0, set()
     for row in ws.get_all_values(value_render_option="UNFORMATTED_VALUE")[1:]:
-        if str(_get_cell(row, col["Traded"])).strip().upper() != "YES":
+        if str(_get_cell(row, col["Traded"])).strip().upper() != "YES" or is_option(_get_cell(row, col["Instrument"])):
             continue
         if _get_cell(row, col["Exit_Date"]) == "" and _get_cell(row, col["Exit_Price"]) == "":
             open_tickers.add(str(_get_cell(row, col["Ticker"])).strip().upper())
