@@ -1657,7 +1657,7 @@ with st.sidebar:
     weekly_budget = st.number_input("Weekly Budget ($)", min_value=100.0, max_value=100000.0, value=500.0, step=50.0)
     max_positions_per_week = st.slider("Max Positions / Week", 1, 5, 2)
     option_limit = st.number_input(
-        "Most to pay for one option ($)", min_value=50.0, max_value=100000.0, value=500.0, step=50.0,
+        "Most to pay for one option ($)", min_value=50.0, max_value=100000.0, value=1000.0, step=50.0,
         help="You can lose all of it. An option that costs more than this is never shown as a BUY.",
     )
 
