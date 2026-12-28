@@ -18,8 +18,8 @@ from option_value import (
     MAX_SPREAD, SELL_BEFORE_DAYS, holding_days, option_action, pick_contract, pick_expiry, rate_contract, results_at_sale,
 )
 from daily_list import (
-    DEFAULT_TICKERS, MAX_TYPED, as_table, build_rows, caution, clean_tickers, evaluate_list, headline as list_headline, parse_watchlist,
-    parse_week_usage,
+    DEFAULT_TICKERS, MAX_TYPED, as_table, build_rows, buy_tickers, caution, clean_tickers, evaluate_list, fetch_industries,
+    headline as list_headline, industry_warnings, parse_watchlist, parse_week_usage,
 )
 from strategy_summary import build_summary, parse_saturday_rows, read_sheet_values, render_summary
 from analysis_engine import (
@@ -120,11 +120,12 @@ def show_my_stocks(cfg):
                 log_status, log_values = load_sheet_tab("Saturday_Signals")
                 spent, trades, open_tickers = parse_week_usage(log_values, pd.Timestamp.now(tz="UTC").date())
                 rows = build_rows(evaluate_list(stocks, cfg), cfg, spent, trades, open_tickers)
+                same_industry = industry_warnings(rows, fetch_industries(buy_tickers(rows)))
             if log_status == "ok":
                 limit = f"You have logged {trades} trade{'s' if trades != 1 else ''} (\\${spent:.0f}) this week, and the amounts allow for that."
             else:
                 limit = "Your logged trades could not be read, so take off anything you already bought this week."
-            st.session_state.my_stocks = {"rows": rows, "limit": limit, "time": pd.Timestamp.now(tz="Europe/London").strftime("%d %b, %H:%M")}
+            st.session_state.my_stocks = {"rows": rows, "limit": limit, "warnings": same_industry, "time": pd.Timestamp.now(tz="Europe/London").strftime("%d %b, %H:%M")}
         except Exception as exc:
             st.session_state.my_stocks = None
             st.error(f"The list could not be checked: {str(exc)[:100]}")
@@ -132,7 +133,11 @@ def show_my_stocks(cfg):
     result = st.session_state.get("my_stocks")
     if result:
         st.markdown(f"**{list_headline(result['rows'])}**")
+        for warning in result["warnings"]:
+            st.markdown(f"⚠️ {warning}")
         st.markdown(as_table(result["rows"]))
+        if buy_tickers(result["rows"]):
+            st.caption("Loss at stop is before costs. It can be bigger if the price jumps past your stop, for example overnight.")
         st.caption(
             f"Checked {result['time']} UK time, with the same rules as your emails. {result['limit']} {caution(result['rows'])}"
         )

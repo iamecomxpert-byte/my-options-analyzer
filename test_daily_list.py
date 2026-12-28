@@ -89,6 +89,20 @@ class Rows(unittest.TestCase):
         self.assertIn("No earnings date", note)
         self.assertIn("score is incomplete", note)
 
+    def test_loss_at_stop(self):
+        rows = dl.build_rows([stock(t, "BUY", n) for t, n in (("A", 4), ("B", 3), ("C", 2))] + [stock("D")], CFG)
+        self.assertEqual([r.get("loss") for r in rows], [25.0, 25.0, 25.0, None])  # stop is 10% below the price
+        self.assertIn("\\$25 on \\$250", dl.as_table(rows))
+        self.assertNotIn("loss", dl.build_rows([stock("A", "BUY", 2, practice=True)], CFG)[0])
+
+    def test_same_industry_warning(self):
+        rows = dl.build_rows([stock("HD", "BUY", 4), stock("LOW", "BUY", 3), stock("SO", "BUY", 2), stock("KSS")], CFG)
+        found = dl.industry_warnings(rows, {"HD": "Shops", "LOW": "Shops", "SO": "Power", "KSS": "Shops"})
+        self.assertEqual(len(found), 1)
+        self.assertIn("HD and LOW are in the same industry (Shops)", found[0])
+        self.assertIn("No industry was found for SO", dl.industry_warnings(rows, {"HD": "Shops", "LOW": "Homes"})[0])
+        self.assertEqual(dl.industry_warnings([], {}), [])
+
     def test_table_cannot_be_broken_by_symbols(self):
         row = dl.build_rows([stock("A", "ALMOST", gate_reason="below $90 | x")], CFG)[0]
         self.assertIn("below \\$90 / x", dl.as_table([row]))
