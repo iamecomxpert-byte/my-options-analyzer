@@ -148,8 +148,7 @@ def fetch_headless_sentiment(ticker: str) -> tuple[dict | None, bool]:
         )
         prompt = (
             f"Analyze recent news for {ticker} and return ONLY JSON with keys "
-            f"sentiment_score (float -1.0 to 1.0), sentiment_label (Bullish/Neutral/Bearish).
-{headlines}"
+            f"sentiment_score (float -1.0 to 1.0), sentiment_label (Bullish/Neutral/Bearish).\n{headlines}"
         )
         g_resp = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
