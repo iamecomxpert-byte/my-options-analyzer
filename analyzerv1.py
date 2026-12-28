@@ -14,6 +14,7 @@ warnings.filterwarnings('ignore')
 # --- PAGE CONFIG MUST BE FIRST ---
 st.set_page_config(page_title="Analyst Pro Options Suite v7", layout="wide")
 
+from option_value import best_by_result, cautious_volatility, describe_result, expected_result
 from strategy_summary import build_summary, parse_saturday_rows, read_saturday_values, render_summary
 from analysis_engine import (
     AnalyzerConfig,
@@ -953,13 +954,24 @@ def calculate_gamma_theta_ratio(gamma, theta):
     except (TypeError, ValueError, ZeroDivisionError):
         return 0.0
         
-def apply_skew_penalty(ev, skew):
-    """Apply penalty to EV based on put/call skew."""
-    if skew < -0.05:
-        return ev * 0.85
-    elif skew > 0.05:
-        return ev * 1.05
-    return ev
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_interest_rate():
+    """Current 3-month US Treasury bill rate, or 4% if it can't be loaded."""
+    try:
+        rate = float(yf.Ticker("^IRX").history(period="5d")['Close'].dropna().iloc[-1]) / 100
+        return rate if 0 <= rate < 0.2 else 0.04
+    except Exception:
+        return 0.04
+
+def get_option_result(ticker, stock_price, row, days, profit_target_pct, stop_loss_pct):
+    """Expected result for one call after the spread. The values are None without a live quote."""
+    hist = get_cached_stock_history(ticker, "1y")
+    result = expected_result(
+        stock_price, row['strike'], days, row.get('bid'), row.get('ask'),
+        cautious_volatility(hist['Close']) if not hist.empty else None,
+        get_interest_rate(), profit_target_pct, stop_loss_pct,
+    )
+    return result or {'ev': None, 'ev_pct': None, 'p_target': None, 'p_stop': None, 'p_neither': None}
 
 def calculate_enhanced_cts(delta, p_touch, gamma_theta_ratio, tech_score):
     """
@@ -1009,8 +1021,7 @@ def get_best_contract_for_strategy(ticker, profit_target_pct, stop_loss_pct, cur
         if not valid_expiries:
             return None
         
-        best_contract = None
-        best_ev = -float('inf')
+        candidates = []
         
         for exp_date, days_exp in valid_expiries:
             calls_df, puts_df = get_cached_option_chain(ticker, exp_date)
@@ -1028,37 +1039,25 @@ def get_best_contract_for_strategy(ticker, profit_target_pct, stop_loss_pct, cur
                 
                 if delta_min <= d <= delta_max:
                     p_touch = calculate_p_touch(current_price, row['strike'], t_yrs, row['impliedVolatility'])
-                    ev_val = (p_touch * (mid_p * (1 + profit_target_pct / 100))) - ((1 - p_touch) * (mid_p * (stop_loss_pct / 100)))
-                    
-                    # Apply skew penalty
-                    try:
-                        if puts_df is not None and not puts_df.empty:
-                            skew_val, _ = calculate_skew(calls_df, puts_df, current_price, row['strike'])
-                            ev_val = apply_skew_penalty(ev_val, skew_val / 100)
-                    except:
-                        pass
-                    
                     # Calculate CTS with Gamma/Theta
                     gt_ratio = calculate_gamma_theta_ratio(g, t)
                     cts = calculate_enhanced_cts(d, p_touch, gt_ratio, 2)  # Default tech_score = 2
                     
-                    if ev_val > best_ev:
-                        best_ev = ev_val
-                        best_contract = {
-                            'strike': row['strike'],
-                            'mid': mid_p,
-                            'expiry': exp_date,
-                            'days': days_exp,
-                            'delta': d,
-                            'ev': ev_val,
-                            'cts': cts,
-                            'iv': row['impliedVolatility'],
-                            'gamma': g,
-                            'theta': t,
-                            'gamma_theta_ratio': gt_ratio
-                        }
+                    candidates.append({
+                        'strike': row['strike'],
+                        'mid': mid_p,
+                        'expiry': exp_date,
+                        'days': days_exp,
+                        'delta': d,
+                        'cts': cts,
+                        'iv': row['impliedVolatility'],
+                        'gamma': g,
+                        'theta': t,
+                        'gamma_theta_ratio': gt_ratio,
+                        **get_option_result(ticker, current_price, row, days_exp, profit_target_pct, stop_loss_pct),
+                    })
         
-        return best_contract
+        return best_by_result(candidates)
     except Exception as e:
         return None
 
@@ -1162,8 +1161,7 @@ def get_strategy_for_expiry(ticker, expiry, delta_min, delta_max, profit_target_
         days_to_expiry = (pd.to_datetime(expiry).date() - datetime.now().date()).days
         t_yrs = max(days_to_expiry, 1) / 365
         
-        best_contract = None
-        best_ev = -float('inf')
+        candidates = []
         
         for _, row in calls_df.iterrows():
             mid_p = (row['bid'] + row['ask']) / 2 if row['bid'] > 0 else row['lastPrice']
@@ -1174,25 +1172,26 @@ def get_strategy_for_expiry(ticker, expiry, delta_min, delta_max, profit_target_
             
             if delta_min <= d <= delta_max:
                 p_touch = calculate_p_touch(current_price, row['strike'], t_yrs, row['impliedVolatility'])
-                ev_val = (p_touch * (mid_p * (1 + profit_target_pct / 100))) - ((1 - p_touch) * (mid_p * (stop_loss_pct / 100)))
                 cts = int(((d * 0.4) + (p_touch * 0.4) + (0.5 * 0.2)) * 100)
                 
-                if ev_val > best_ev:
-                    best_ev = ev_val
-                    best_contract = {
-                        'strike': row['strike'],
-                        'mid': mid_p,
-                        'delta': d,
-                        'ev': ev_val,
-                        'cts': cts,
-                        'days': days_to_expiry,
-                        'iv': row['impliedVolatility'],
-                        'gamma': g,
-                        'theta': t,
-                        'gamma_theta_ratio': calculate_gamma_theta_ratio(g, t)
-                    }
+                candidates.append({
+                    'strike': row['strike'],
+                    'mid': mid_p,
+                    'delta': d,
+                    'cts': cts,
+                    'days': days_to_expiry,
+                    'iv': row['impliedVolatility'],
+                    'gamma': g,
+                    'theta': t,
+                    'gamma_theta_ratio': calculate_gamma_theta_ratio(g, t),
+                    **get_option_result(ticker, current_price, row, days_to_expiry, profit_target_pct, stop_loss_pct),
+                })
         
-        return best_contract
+        if not candidates:
+            return None
+        # Without any live quote, still show the middle contract. It can't be rated BUY.
+        middle = (delta_min + delta_max) / 2
+        return best_by_result(candidates) or min(candidates, key=lambda c: abs(c['delta'] - middle))
     except Exception:
         return None
 
@@ -2626,6 +2625,8 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                         action = "⛔ AVOID"
                     elif not _is_buy_now:
                         action = "⏳ WAIT"
+                    elif contract['ev'] is None or contract['ev'] <= 0:
+                        action = "❌ DROP"
                     elif score >= 65:
                         action = "✅ BUY"
                     elif score >= 55:
@@ -2640,19 +2641,20 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                         "Entry": f"${entry:.2f}",
                         "Target": f"${target:.2f}",
                         "Stop": f"${stop:.2f}",
+                        "Expected": describe_result(contract),
                         "Score": f"{score}/100",
                         "Action": action,
                         "tab_index": config["tab_index"]
                     })
             
             if table_data:
-                col_headers = st.columns([1.5, 1.2, 0.8, 0.8, 0.8, 0.8, 0.8])
-                headers = ["Strategy", "Strike", "Entry", "Target", "Stop", "Score", "Action"]
+                col_headers = st.columns([1.5, 1.2, 0.8, 0.8, 0.8, 1.0, 0.8, 0.8])
+                headers = ["Strategy", "Strike", "Entry", "Target", "Stop", "Expected*", "Score", "Action"]
                 for col, header in zip(col_headers, headers):
                     col.markdown(f"**{header}**")
                 
                 for idx, row in enumerate(table_data):
-                    cols = st.columns([1.5, 1.2, 0.8, 0.8, 0.8, 0.8, 0.8])
+                    cols = st.columns([1.5, 1.2, 0.8, 0.8, 0.8, 1.0, 0.8, 0.8])
                     with cols[0]:
                         st.markdown(f"<span title='{row['tooltip']}'>{row['Strategy']}</span>", unsafe_allow_html=True)
                     with cols[1]:
@@ -2664,8 +2666,10 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                     with cols[4]:
                         st.write(row["Stop"])
                     with cols[5]:
-                        st.write(row["Score"])
+                        st.text(row["Expected"])
                     with cols[6]:
+                        st.write(row["Score"])
+                    with cols[7]:
                         if st.button(
                             row["Action"],
                             key=f"dashboard_strategy_{idx}_{row['tab_index']}",
@@ -2673,6 +2677,11 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                         ):
                             st.session_state.active_tab = row["tab_index"]
                             st.rerun()
+                st.caption(
+                    "*Average profit or loss per contract, after the bid-ask spread, using your target and stop settings. "
+                    "Below zero means the option costs more than it is likely to return, so it can't be a BUY. "
+                    "It doesn't predict which way the stock will go."
+                )
             else:
                 st.warning(f"No strategy recommendations available for expiry {current_expiry}")
         else:
@@ -2823,17 +2832,6 @@ with t_analysis:
                     
                     d, g, t, v = calculate_greeks(S, row['strike'], T_years, 0.05, row['impliedVolatility'])
                     p_touch = calculate_p_touch(S, row['strike'], T_years, row['impliedVolatility'])
-                    pot_profit = mid * (1 + profit_target_pct / 100)
-                    pot_loss = mid * (stop_loss_pct / 100)
-                    ev = (p_touch * pot_profit) - ((1 - p_touch) * pot_loss)
-                    
-                    try:
-                        if puts_df is not None and not puts_df.empty:
-                            skew_val, _ = calculate_skew(calls_df, puts_df, S, row['strike'])
-                            ev = apply_skew_penalty(ev, skew_val / 100)
-                    except:
-                        pass
-                    
                     gt_ratio = calculate_gamma_theta_ratio(g, t)
                     cts = calculate_enhanced_cts(d, p_touch, gt_ratio, tech_score)
                     
@@ -2852,11 +2850,12 @@ with t_analysis:
                     
                     item = {
                         'strike': row['strike'], 'mid': mid, 'delta': d, 'theta': t, 'gamma': g, 'vega': v,
-                        'iv': row['impliedVolatility'], 'p_touch': p_touch, 'ev': ev, 'cts': cts, 
+                        'iv': row['impliedVolatility'], 'p_touch': p_touch, 'cts': cts, 
                         'symbol': row['contractSymbol'], 'volume': volume, 'open_interest': open_interest,
                         'bid': bid, 'ask': ask, 'spread': spread, 'spread_pct': spread_pct,
                         'liquidity_status': liquidity_status, 'liquidity_warning': liquidity_warning,
-                        'gamma_theta_ratio': gt_ratio
+                        'gamma_theta_ratio': gt_ratio,
+                        **get_option_result(st.session_state.current_ticker, S, row, days_to_expiry, profit_target_pct, stop_loss_pct),
                     }
                     
                     all_available_contracts.append(item)
@@ -2867,14 +2866,19 @@ with t_analysis:
                     st.error("No valid options contracts returned.")
                     return
 
-                if tier_contracts:
-                    best_contract = max(tier_contracts, key=lambda x: x['ev'])
-                else:
+                best_contract = best_by_result(tier_contracts)
+                if best_contract is None:
                     target_delta = (delta_min + delta_max) / 2
                     best_contract = min(all_available_contracts, key=lambda x: abs(x['delta'] - target_delta))
+                best_is_positive = best_contract['ev'] is not None and best_contract['ev'] > 0
                 
-                st.markdown("### ⭐ RECOMMENDED STRIKE FOR THIS EXPIRY")
-                st.markdown(f"*Best structure based on highest Expected Value (EV) for {tier_label} strategy*")
+                if best_is_positive:
+                    st.markdown("### ⭐ BEST-VALUE STRIKE FOR THIS EXPIRY")
+                    st.markdown(f"*Best expected result for the money in the {tier_label} range. This doesn't mean you should buy it today.*")
+                else:
+                    st.markdown("### ⛔ NO GOOD-VALUE STRIKE FOR THIS EXPIRY")
+                    reason = "has no live quote" if best_contract['ev'] is None else f"is expected to lose money ({describe_result(best_contract)} per contract)"
+                    st.warning(f"The best {tier_label} contract found {reason}. It is shown for reference only.")
                 
                 if best_contract.get('gamma_theta_ratio', 0) > 1.0:
                     st.caption(f"⚡ Gamma/Theta Ratio: {best_contract['gamma_theta_ratio']:.2f} (Excellent acceleration)")
@@ -2887,9 +2891,10 @@ with t_analysis:
                 reco_hold = min(int(days_to_expiry * 0.4), 45)
                 reco_date = (datetime.now() + timedelta(days=reco_hold)).strftime('%B %d, %Y')
                 
+                reco_color, reco_bg = ("#4CAF50", "rgba(76, 175, 80, 0.1)") if best_is_positive else ("#6c757d", "rgba(108, 117, 125, 0.1)")
                 reco_html = f"""
-                <div style="border: 2px solid #4CAF50; padding: 20px; border-radius: 10px; background-color: rgba(76, 175, 80, 0.1); margin-bottom: 25px;">
-                    <h4 style="margin-top:0; color:#4CAF50;">🎯 ${best_contract['strike']:.2f} Call Option</h4>
+                <div style="border: 2px solid {reco_color}; padding: 20px; border-radius: 10px; background-color: {reco_bg}; margin-bottom: 25px;">
+                    <h4 style="margin-top:0; color:{reco_color};">🎯 ${best_contract['strike']:.2f} Call Option</h4>
                     <table style="width:100%; border:none; color:inherit; margin-top:10px;">
                         <tr>
                             <td><b>Composite Score:</b></td>
@@ -2954,16 +2959,19 @@ with t_analysis:
                     st.markdown("### 📊 Mathematical Output Summary")
                     c1, c2, c3 = st.columns([1.5, 1.5, 2])
                     with c1:
-                        if selected_contract['cts'] >= 55 and selected_contract['ev'] > 0:
+                        has_edge = selected_contract['ev'] is not None and selected_contract['ev'] > 0
+                        if selected_contract['ev'] is None:
+                            st.warning("⚠️ NO LIVE QUOTE: this contract can't be rated, so don't buy it.")
+                        elif selected_contract['cts'] >= 55 and has_edge:
                             if strategy_summary["money_buy_now"]:
                                 st.success("✅ CONTRACT PASSES THE CHECKS")
                             else:
                                 st.info(f"ℹ️ Contract passes the checks, but don't buy it. Today's decision: {strategy_summary['action']}")
                             st.caption("This rates the option contract, not the stock. The Strategy Summary on the Dashboard decides whether to buy.")
-                        elif selected_contract['cts'] >= 40 and selected_contract['ev'] > 0:
+                        elif selected_contract['cts'] >= 40 and has_edge:
                             st.warning("⚠️ WEAK EDGE PATTERN")
                         else:
-                            st.error("❌ NEGATIVE EXPECTANCY AVOID")
+                            st.error("❌ AVOID: expected to lose money" if not has_edge else "❌ AVOID: low contract score")
                         st.metric("Composite Score", f"{selected_contract['cts']}/100")
                         st.metric("Entry Target", f"${selected_contract['mid']:.2f}")
                         
@@ -2977,8 +2985,14 @@ with t_analysis:
                     with c3:
                         st.write("**Stochastic Engine Outputs**")
                         st.write(f"- Stat Probability: `{selected_contract['delta'] * 100:.1f}%`")
-                        st.write(f"- Touch Probability: `{selected_contract['p_touch'] * 100:.1f}%`")
-                        st.write(f"- Expected Value: `{selected_contract['ev']:.3f}`")
+                        st.write(f"- Stock Touches Strike: `{selected_contract['p_touch'] * 100:.1f}%`")
+                        st.write(f"- Expected Result: `{describe_result(selected_contract)}` per contract, after the spread")
+                        if selected_contract['ev'] is not None:
+                            st.write(
+                                f"- Reaches your target first: `{selected_contract['p_target'] * 100:.0f}%` | "
+                                f"your stop first: `{selected_contract['p_stop'] * 100:.0f}%` | "
+                                f"neither: `{selected_contract['p_neither'] * 100:.0f}%`"
+                            )
                         st.write(f"- Gamma/Theta Ratio: `{selected_contract.get('gamma_theta_ratio', 0):.2f}`")
                         st.write(f"- IV: `{selected_contract['iv']*100:.1f}%` | Theta: `-{abs(selected_contract['theta']):.3f}`")
                         st.write(f"- Bid-Ask Spread: `${selected_contract['spread']:.2f}` ({selected_contract['spread_pct']:.1f}%)")
@@ -3571,12 +3585,12 @@ with t_edu:
     
     st.divider()
     
-    st.subheader("📊 Phase 5: Gamma/Theta Ratio & Skew Penalty")
+    st.subheader("📊 Phase 5: Gamma/Theta Ratio & Expected Result")
     st.markdown("""
     | Indicator | What It Measures | How To Use |
     |-----------|------------------|------------|
     | **Gamma/Theta Ratio** | Acceleration vs time decay | > 1.0 = Good acceleration potential; > 1.5 = Excellent for 5-day targets |
-    | **Skew Penalty** | Adjusts EV based on put/call skew | Negative skew = 15% EV penalty; Positive skew = 5% EV bonus |
+    | **Expected Result** | Average profit or loss per contract after the spread | Below zero = avoid; above zero = fairly cheap, not a prediction |
     """)
     
     st.divider()
@@ -3670,7 +3684,7 @@ with t_edu:
     
     **Step 7: Math Confirmation**
     - [ ] Composite Score > 55
-    - [ ] Expected Value > 0.25
+    - [ ] Expected Result above $0
     
     **Step 8: Trade Management Plan**
     - [ ] Dynamic target calculated
