@@ -1,5 +1,6 @@
 """Checks for the "My stocks today" list. Run with: python -m unittest test_daily_list"""
 import unittest
+from datetime import date
 from unittest import mock
 
 import daily_list as dl
@@ -11,11 +12,11 @@ CFG = AnalyzerConfig()
 def stock(ticker, bucket="WATCH", score=0.0, practice=False, owned=False, stop=None, target=None, **extra):
     rec = dict(
         signal_bucket=bucket, net_score=score, gate_reason="Good score, but x", factor_details=["❌ RSI: high", "⚪ PCR: ok"],
-        entry_status="BUY NOW", setup_type="TREND" if bucket == "BUY" else "", is_practice=practice,
-        entry_zone_low=95.0, entry_zone_high=101.0, stop_loss=90.0, target_price=120.0, alloc_usd=0 if practice else 500,
+        entry_status="BUY NOW", earnings_days_until=30, setup_type="TREND" if bucket == "BUY" else "", is_practice=practice,
+        entry_zone_low=95.0, entry_zone_high=101.0, stop_loss=90.0, target_price=120.0, alloc_usd=0 if practice else 250,
     )
     rec.update(extra)
-    return dict(ticker=ticker, owned=owned, stop=stop, target=target, payload={"price": 100.0}, rec=rec)
+    return dict(ticker=ticker, owned=owned, stop=stop, target=target, payload={"price": 100.0, "pcr": 0.7}, rec=rec)
 
 
 def dict_set(item):
@@ -40,7 +41,7 @@ class Rows(unittest.TestCase):
     def test_money_buys_stay_within_the_budget(self):
         rows = dl.build_rows([stock(t, "BUY", s) for t, s in (("A", 4), ("B", 3), ("C", 2))], CFG)
         self.assertEqual([r["rank"] for r in rows], [1, 1, 3])
-        self.assertIn("up to $500", rows[0]["label"])
+        self.assertIn("up to $250", rows[0]["label"])
 
     def test_owned_stocks_flag_stops_targets_and_gaps(self):
         cases = [((110, 130), "STOP HIT"), ((80, 95), "TARGET HIT"), ((80, 130), "HOLD"), ((None, 130), "NO ALARM")]
@@ -65,7 +66,7 @@ class Rows(unittest.TestCase):
 
     def test_buys_keep_the_engine_order(self):
         items = [stock("A", "BUY", 1), stock("B", "BUY", 9)]
-        with mock.patch.object(dl, "select_daily_list", side_effect=lambda e, c: ([dict_set(x) for x in e], [], [])):
+        with mock.patch.object(dl, "select_daily_list", side_effect=lambda e, *_: ([dict_set(x) for x in e], [], [])):
             rows = dl.build_rows(items, CFG)
         self.assertEqual([r["ticker"] for r in rows], ["A", "B"])
 
@@ -75,6 +76,19 @@ class Rows(unittest.TestCase):
         self.assertIn("56%", dl.caution(money))
         self.assertNotIn("56%", dl.caution(practice))
         self.assertIn("tracking only", dl.caution(practice))
+
+    def test_trades_already_made_this_week_count(self):
+        items = lambda: [stock(t, "BUY", s) for t, s in (("A", 4), ("B", 3), ("C", 2))]
+        rows = dl.build_rows(items(), CFG, spent=250, trades=1, open_tickers={"A"})
+        self.assertEqual({r["ticker"]: r["rank"] for r in rows}, {"A": 3, "B": 1, "C": 3})
+        self.assertIn("already have a trade", next(r for r in rows if r["ticker"] == "A")["label"])
+
+    def test_data_gaps_are_shown(self):
+        item = stock("A", "BUY", 2, earnings_days_until=None)
+        item["payload"]["pcr"] = 0.85
+        note = dl.build_rows([item], CFG)[0]["note"]
+        self.assertIn("No earnings date", note)
+        self.assertIn("score is incomplete", note)
 
     def test_table_cannot_be_broken_by_symbols(self):
         row = dl.build_rows([stock("A", "ALMOST", gate_reason="below $90 | x")], CFG)[0]
@@ -92,13 +106,21 @@ class Inputs(unittest.TestCase):
         ])
         self.assertEqual([(s["ticker"], s["owned"], s["stop"]) for s in found], [("NVDA", True, 1100.5), ("AAPL", False, None)])
 
+    def test_week_usage_reads_the_sheet_rows(self):
+        head = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD"]
+        rows = [head, ["A", "Yes", "2026-12-29", "", "", "$250.00"], ["B", "Yes", "2026-12-28", "2026-12-30", "5", "240"],
+                ["C", "Yes", "2026-12-24", "", "", "100"], ["D", "No", "2026-12-29", "", "", ""]]
+        self.assertEqual(dl.parse_week_usage(rows, date(2026, 12, 30)), (490.0, 2, {"A", "C"}))
+        self.assertEqual(dl.parse_week_usage([], date(2026, 12, 30)), (0.0, 0, set()))
+
     def test_one_failure_does_not_stop_the_list(self):
         def fake(ticker, *_):
             if ticker == "BAD":
                 raise RuntimeError
-            return {"payload": {"price": 1.0}, "rec": {"ok": 1}}
+            return {"payload": {"price": 1.0, "pcr": 0.7, "upcoming_earnings": {}}, "rec": {"ok": 1}}
         with mock.patch.object(dl, "fetch_market_context", return_value=(None, 16.0)), \
-                mock.patch.object(dl, "evaluate_ticker", side_effect=fake):
+                mock.patch.object(dl, "evaluate_ticker", side_effect=fake), \
+                mock.patch.object(dl.time, "sleep"):
             found = dl.evaluate_list([{"ticker": "BAD"}, {"ticker": "OK"}], CFG)
         self.assertEqual([e["rec"] is None for e in found], [True, False])
 

@@ -17,6 +17,7 @@ st.set_page_config(page_title="Analyst Pro Options Suite v7", layout="wide")
 from option_value import best_by_result, cautious_volatility, describe_result, expected_result
 from daily_list import (
     DEFAULT_TICKERS, as_table, build_rows, caution, clean_tickers, evaluate_list, headline, parse_watchlist,
+    parse_week_usage,
 )
 from strategy_summary import build_summary, parse_saturday_rows, read_sheet_values, render_summary
 from analysis_engine import (
@@ -110,8 +111,14 @@ def show_my_stocks(cfg):
             st.query_params["tickers"] = ",".join(s["ticker"] for s in stocks)
         try:
             with st.spinner(f"Checking {len(stocks)} stocks. This can take a minute..."):
-                rows = build_rows(evaluate_list(stocks, cfg), cfg)
-            st.session_state.my_stocks = {"rows": rows, "time": pd.Timestamp.now(tz="Europe/London").strftime("%d %b, %H:%M")}
+                log_status, log_values = load_sheet_tab("Saturday_Signals")
+                spent, trades, open_tickers = parse_week_usage(log_values, pd.Timestamp.now(tz="UTC").date())
+                rows = build_rows(evaluate_list(stocks, cfg), cfg, spent, trades, open_tickers)
+            if log_status == "ok":
+                limit = f"You have logged {trades} trade{'s' if trades != 1 else ''} (\\${spent:.0f}) this week, and the amounts allow for that."
+            else:
+                limit = "Your logged trades could not be read, so take off anything you already bought this week."
+            st.session_state.my_stocks = {"rows": rows, "limit": limit, "time": pd.Timestamp.now(tz="Europe/London").strftime("%d %b, %H:%M")}
         except Exception as exc:
             st.session_state.my_stocks = None
             st.error(f"The list could not be checked: {str(exc)[:100]}")
@@ -121,7 +128,7 @@ def show_my_stocks(cfg):
         st.markdown(f"**{headline(result['rows'])}**")
         st.markdown(as_table(result["rows"]))
         st.caption(
-            f"Checked {result['time']} UK time, with the same rules as your emails. {caution(result['rows'])}"
+            f"Checked {result['time']} UK time, with the same rules as your emails. {result['limit']} {caution(result['rows'])}"
         )
 
 

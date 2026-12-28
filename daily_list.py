@@ -4,9 +4,12 @@ Every decision comes from analysis_engine.evaluate_ticker, the same one the emai
 Nothing here changes a decision, and nothing here writes to the sheet.
 """
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 
-from analysis_engine import evaluate_ticker, fetch_market_context, select_daily_list
+from analysis_engine import BUY_WIN_RATE, evaluate_ticker, fetch_market_context, select_daily_list
+from trade_log import to_date, to_number
 
 DEFAULT_TICKERS = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "PLTR"]
 MAX_TICKERS = 40
@@ -20,34 +23,51 @@ def clean_tickers(text: str) -> list[str]:
     return list(dict.fromkeys(found))[:MAX_TICKERS]
 
 
-def _number(value):
-    try:
-        return float(str(value).replace("$", "").replace(",", "").strip())
-    except ValueError:
-        return None
+def _records(values: list[list[str]]):
+    """Yield a cell(name) lookup for each row, using column names so extra columns don't matter."""
+    col = {str(h).strip(): i for i, h in enumerate(values[0])} if values else {}
+    for row in values[1:]:
+        yield lambda name, row=row: str(row[col[name]]).strip() if name in col and col[name] < len(row) else ""
 
 
 def parse_watchlist(values: list[list[str]]) -> list[dict]:
     """Active stocks in the Watchlist tab, chosen the same way as the daily tracker."""
-    if not values:
-        return []
-    col = {str(h).strip(): i for i, h in enumerate(values[0])}
-
-    def cell(row, name):
-        i = col.get(name)
-        return str(row[i]).strip() if i is not None and i < len(row) else ""
-
     stocks = {}
-    for row in values[1:]:
-        ticker = cell(row, "Ticker").upper()
-        if ticker and cell(row, "Active (Yes/No)").upper() in ("YES", "Y", "TRUE", "1"):
+    for cell in _records(values):
+        ticker = cell("Ticker").upper()
+        if ticker and cell("Active (Yes/No)").upper() in ("YES", "Y", "TRUE", "1"):
             stocks.setdefault(ticker, {
                 "ticker": ticker,
-                "owned": cell(row, "Status").upper() == "ENTERED",
-                "stop": _number(cell(row, "Active_Stop")),
-                "target": _number(cell(row, "Active_Target")),
+                "owned": cell("Status").upper() == "ENTERED",
+                "stop": to_number(cell("Active_Stop")),
+                "target": to_number(cell("Active_Target")),
             })
     return list(stocks.values())[:MAX_TICKERS]
+
+
+def parse_week_usage(values: list[list[str]], today: date) -> tuple[float, int, set]:
+    """Dollars and trades entered since Monday, and stocks with an open trade.
+
+    This gives the same answer as trade_log.week_usage, which can add columns to the sheet.
+    The dashboard must never change the sheet, so it works from rows that were only read.
+    """
+    monday = today - timedelta(days=today.weekday())
+    dollars, trades, open_tickers = 0.0, 0, set()
+    for cell in _records(values):
+        if cell("Traded").upper() != "YES":
+            continue
+        if not cell("Exit_Date") and not cell("Exit_Price"):
+            open_tickers.add(cell("Ticker").upper())
+        entered = to_date(cell("Entry_Date"))
+        if entered and entered >= monday:
+            trades += 1
+            dollars += to_number(cell("Invested_USD")) or 0.0
+    return dollars, trades, open_tickers
+
+
+def options_missing(payload: dict) -> bool:
+    """True when the engine used its stand-in values because option prices did not load."""
+    return payload.get("pcr") == 0.85 and not payload.get("iv_hv_spread") and not payload.get("skew_pct")
 
 
 def evaluate_list(stocks: list[dict], cfg) -> list[dict]:
@@ -55,10 +75,16 @@ def evaluate_list(stocks: list[dict], cfg) -> list[dict]:
     spy_returns, vix = fetch_market_context()
 
     def check(stock):
-        try:
-            result = evaluate_ticker(stock["ticker"], cfg, spy_returns, vix)
-        except Exception:
-            result = None
+        result = None
+        for attempt in range(2):  # Yahoo sometimes refuses a request, so try once more
+            if attempt:
+                time.sleep(1)
+            try:
+                result = evaluate_ticker(stock["ticker"], cfg, spy_returns, vix) or result
+            except Exception:
+                pass
+            if result and not options_missing(result["payload"]) and result["payload"].get("upcoming_earnings"):
+                break
         return {**stock, **(result or {"payload": None, "rec": None})}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -93,10 +119,10 @@ def _owned_row(item: dict) -> dict:
     return {"rank": 0, "label": label, "note": note, "price": price}
 
 
-def build_rows(evaluations: list[dict], cfg) -> list[dict]:
+def build_rows(evaluations: list[dict], cfg, spent: float = 0.0, trades: int = 0, open_tickers=()) -> list[dict]:
     """One row per stock: owned first, then BUYs, almost ready, wait, avoid and no data."""
-    new_ideas = [e for e in evaluations if not e.get("owned") and e["rec"]]
-    shortlist, also_qualified, practice = select_daily_list(new_ideas, cfg)
+    new_ideas = [e for e in evaluations if not e.get("owned") and e["rec"] and e["ticker"] not in open_tickers]
+    shortlist, also_qualified, practice = select_daily_list(new_ideas, cfg, spent, trades)
     group = {id(e): name for name, items in
              (("buy", shortlist), ("also", also_qualified), ("practice", practice)) for e in items}
 
@@ -116,7 +142,7 @@ def build_rows(evaluations: list[dict], cfg) -> list[dict]:
             if bucket == "BUY":
                 now = rec["entry_status"] == "BUY NOW"
                 setup = SETUP_NAMES.get(rec["setup_type"], "")
-                kind = group[id(item)]
+                kind = group.get(id(item), "open")
                 when = "price is in the buy zone" if now else "wait for the buy zone"
                 row["note"] = (
                     f"{when[0].upper()}{when[1:]}: ${rec['entry_zone_low']:.2f} to ${rec['entry_zone_high']:.2f}. "
@@ -124,15 +150,21 @@ def build_rows(evaluations: list[dict], cfg) -> list[dict]:
                 )
                 if rec.get("max_hold_days"):
                     row["note"] += f" Close after {rec['max_hold_days']} trading days if neither is hit."
-                if kind == "practice":
+                if rec.get("earnings_days_until") is None:
+                    row["note"] += " ⚠️ No earnings date was found, so check it before buying."
+                if kind == "open":
+                    row.update(rank=3, label="🔵 STILL A BUY, but you already have a trade in it")
+                elif kind == "practice":
                     row.update(rank=2, label=f"🔵 PRACTICE {setup} BUY ($0)")
                 elif kind == "also":
-                    row.update(rank=3, label=f"🟢 {setup} BUY, over budget ($0)")
+                    row.update(rank=3, label=f"🟢 {setup} BUY, over your weekly limit ($0)")
                 else:
                     row.update(rank=1, label=f"🟢 {setup} BUY {'NOW' if now else 'AT PRICE'}, up to ${item['alloc_usd']:.0f}")
             else:
                 rank, label = {"ALMOST": (4, "🟡 ALMOST READY"), "SELL": (6, "🔴 AVOID")}.get(bucket, (5, "🟡 WAIT"))
                 row.update(rank=rank, label=label, note=holding_back(rec))
+            if options_missing(item["payload"]):
+                row["note"] += " (Option prices didn't load, so the score is incomplete.)"
         row.update(
             ticker=item["ticker"], score=score,
             score_text="" if score is None else f"{score:+.1f}",
@@ -163,7 +195,7 @@ def caution(rows: list[dict]) -> str:
     """What is and isn't proven about today's BUYs."""
     text = "No BUY rule in this app has been shown to beat simply holding the S&P 500."
     if any(r["rank"] in (1, 3) for r in rows):
-        text += " In past-price tests the BUY rule won about 56% of trades, so expect more than 4 in 10 to lose money."
+        text += f" In past-price tests the BUY rule won about {BUY_WIN_RATE}% of trades, so expect about {100 - BUY_WIN_RATE} in 100 to lose money."
     if any(r["rank"] == 2 for r in rows):
         text += " Practice BUYs are for tracking only."
     return text
