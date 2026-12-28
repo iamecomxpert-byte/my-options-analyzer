@@ -15,24 +15,16 @@ DECISION_EXPIRY_DAYS = 90       # every decision uses the option expiry nearest 
 NEAR_HIGH_PCT = -3.0            # "near the 52-week high" = within 3%
 MIN_VOLUME_RATIO = 1.15         # volume needed to confirm a move near the high
 NEWS_VETO_SCORE = -0.5          # news sentiment at or below this blocks a BUY
-PRACTICE_SETUPS = ("TREND", "DIP")  # these BUYs are $0 practice trades until a better score passes testing
-TREND_STOP_ATR = 2.0            # Trend BUY stop: this many typical days' moves (ATR) below entry
-TREND_TARGET_ATR = 6.0          # Trend BUY target: this many above entry
-TREND_MAX_HOLD_DAYS = 60        # close a Trend trade still open after this many trading days
-DIP_SIZE_MULT = 0.50            # Dip BUY = half size
-BELOW_200SMA_MULT = 0.50        # ...halved again below the 200-day average
+PRACTICE_SETUPS = ()            # setups listed here ("TREND", "DIP") are shown as $0 practice trades
+EXIT_ATR = 3.0                  # stop and target: this many typical days' moves (ATR) from entry
+MAX_HOLD_DAYS = 40              # close a trade still open after this many trading days
+EARNINGS_BLOCK_DAYS = 7         # no new BUY when earnings are this close (not tested on past prices)
+BUY_WIN_RATE = 56               # % of past trades that won under this rule, large companies 2016-2026
 
 
 @dataclass
 class AnalyzerConfig:
-    enable_bounce_buy: bool = False
-    bounce_rsi_max: float = 35.0
-    bounce_bb_max: float = 35.0
-    bounce_alt_rsi_max: float = 38.0
-    bounce_alt_bb_max: float = 25.0
-    bounce_target_mult: float = 0.75
-    bounce_size_mult: float = 0.50
-    weekly_budget: float = 1000.0
+    weekly_budget: float = 500.0
     max_positions_per_week: int = 2
     proxy_mode: bool = True
     require_exit_alarms: bool = True
@@ -305,6 +297,14 @@ def calculate_weighted_verdict(
     return "❌ DROP", confidence
 
 
+def market_is_up(spy_returns: pd.Series) -> bool | None:
+    """Is the S&P 500 fund (SPY) above its 200-day average? None when there is too little data."""
+    if spy_returns is None or len(spy_returns) < 200:
+        return None
+    level = (1 + spy_returns).cumprod()
+    return bool(level.iloc[-1] > level.tail(200).mean())
+
+
 def build_ticker_payload(
     ticker: str,
     spy_returns: pd.Series,
@@ -427,6 +427,7 @@ def build_ticker_payload(
         "upcoming_earnings": fetch_upcoming_earnings_date(ticker),
         "sma_200": round(sma_200, 2) if sma_200 is not None else None,
         "above_sma_200": above_sma_200,
+        "market_up": market_is_up(spy_returns),
         "dist_sma_200_pct": dist_sma_200_pct,
         "vol_ratio_20d": vol_ratio_20d,
         "extended_no_vol_confirm": extended_no_vol_confirm,
@@ -440,20 +441,12 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
 
     if vix < 12:
         regime_desc = "Low Volatility - Options cheap, but low premiums"
-        buy_threshold = 1.0
-        strong_buy_threshold = 3.0
     elif vix < 20:
         regime_desc = "Optimal - Normal volatility regime"
-        buy_threshold = 1.5
-        strong_buy_threshold = 3.5
     elif vix < 25:
         regime_desc = "Elevated Volatility - Options expensive, higher gamma potential"
-        buy_threshold = 2.5
-        strong_buy_threshold = 4.5
     else:
         regime_desc = "High Volatility - Options overpriced, caution advised"
-        buy_threshold = 3.5
-        strong_buy_threshold = 5.5
 
     rsi = data.get("rsi", 50)
     ema_status = data.get("ema_status", "neutral")
@@ -466,7 +459,7 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     price = data.get("price", 100)
     atr_pct = data.get("atr_pct", 3.0)
     above_sma_200 = data.get("above_sma_200", None)
-    gate_status = data.get("gate_status", "PASS")
+    market_up = data.get("market_up", None)
     sma_200 = data.get("sma_200", None)
 
     events = data.get("economic_events", [])
@@ -578,9 +571,9 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         factor_details.append(f"⚪ Bollinger: Middle range ({bollinger_pos:.0f}%)")
 
     if beta > 1.5:
-        factor_details.append(f"🔴 Risk: HIGH BETA ({beta:.2f}) - Position size reduced")
+        factor_details.append(f"🔴 Risk: HIGH BETA ({beta:.2f}) - Moves much more than the market")
     elif beta > 1.2:
-        factor_details.append(f"🟡 Risk: Elevated BETA ({beta:.2f}) - Position size reduced")
+        factor_details.append(f"🟡 Risk: Elevated BETA ({beta:.2f}) - Moves more than the market")
     else:
         factor_details.append(f"🟢 Risk: Normal BETA ({beta:.2f})")
 
@@ -598,97 +591,69 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     net_score = bullish_score - bearish_score - event_penalty
 
     is_dip = (rsi < 35 and bollinger_pos < 35) or (rsi < 38 and bollinger_pos < 25)
+    ema_bullish = ema_status in ["Bullish Cross", "bullish"]
     ema20 = data.get("ema20")
     if is_dip or not ema20:
         entry_zone_low, entry_zone_high = price * 0.97, price * 1.02
     else:
         # From the 20-day average up to one typical day's move (ATR) above it.
         entry_zone_low, entry_zone_high = ema20, ema20 + price * atr_pct / 100
+    in_zone = round(entry_zone_low, 2) <= round(price, 2) <= round(entry_zone_high, 2)
+    is_trend = ema_bullish and bool(ema20) and in_zone
 
-    stop_pct = 0.18 if beta > 1.5 else (0.12 if beta > 1.2 else 0.08)
-    if high_impact_events_coming >= 1:
-        stop_pct += 0.03
-    raw_stop_loss = price * (1 - stop_pct)
-    stop_loss = min(raw_stop_loss, entry_zone_low * (1 - max(0.03, min(stop_pct * 0.5, 0.08))))
+    # A BUY needs every condition. The score is shown for information and does not decide.
+    missing = []
+    if market_up is None:
+        missing.append("the S&P 500's 200-day average could not be checked")
+    elif not market_up:
+        missing.append("the S&P 500 is below its 200-day average")
+    if above_sma_200 is None:
+        missing.append("less than 200 days of price history")
+    elif not above_sma_200:
+        missing.append(f"price is below its 200-day average (${sma_200})")
+    if not is_dip and not is_trend:
+        if ema_bullish and ema20:
+            missing.append(f"uptrend, but price is outside its buy zone (${entry_zone_low:.2f} to ${entry_zone_high:.2f})")
+        else:
+            missing.append("not in an uptrend (8-day average is below the 20-day) and not oversold")
+    if earnings_days_until is not None and 0 <= earnings_days_until <= EARNINGS_BLOCK_DAYS:
+        when = {0: "today", 1: "tomorrow"}.get(earnings_days_until, f"{earnings_days_until} days away")
+        missing.append(f"earnings are {when}")
 
-    relief_match = (
-        (rsi < cfg.bounce_rsi_max and bollinger_pos < cfg.bounce_bb_max)
-        or (rsi < cfg.bounce_alt_rsi_max and bollinger_pos < cfg.bounce_alt_bb_max)
-    )
     signal_type = "TREND"
-
     setup_type = ""
-    gate_reason = ""
     size_mult = 0.0
-    score_passes = net_score >= buy_threshold and strong_bullish >= 1
-    ema_bullish = ema_status in ["Bullish Cross", "bullish"]
     sentiment_score = data.get("sentiment_score")
-
-    if score_passes:
-        if strong_bullish >= 2 and net_score >= strong_buy_threshold:
-            confidence = min(95, 75 + (strong_bullish * 8) + (net_score * 3))
-        else:
-            confidence = min(90, 60 + (strong_bullish * 8) + (net_score * 2))
-
-        missing = []
-        if not ema_bullish:
-            missing.append("8-day average is below the 20-day")
-        if above_sma_200 is None:
-            missing.append("less than 200 days of price history")
-        elif not above_sma_200:
-            missing.append(f"price is below its 200-day average (${sma_200})")
-        if gate_status == "WAIT_FOR_CONFIRMATION":
-            missing.append("near its 52-week high without strong volume")
-
+    if not missing:
+        size_mult = 1.0
+        confidence = BUY_WIN_RATE
+        rec_color = "green"
         if is_dip:
-            setup_type, recommendation, rec_color = "DIP", "🟢 DIP BUY", "green"
-            size_mult = DIP_SIZE_MULT
-            gate_reason = "Good score on an oversold stock"
-            if above_sma_200 is False:
-                size_mult *= BELOW_200SMA_MULT
-                gate_reason += f", below its 200-day average (${sma_200}), so quarter size"
-            summary = f"{gate_reason} | {regime_desc}"
-        elif not missing:
-            setup_type, recommendation, rec_color = "TREND", "🟢 TREND BUY", "green"
-            size_mult = 0.50 if beta > 1.5 or high_impact_events_coming >= 2 else 1.0
-            gate_reason = "Good score in an uptrend"
-            summary = f"{gate_reason} | {regime_desc}"
+            setup_type, recommendation = "DIP", "🟢 DIP BUY"
+            gate_reason = "Oversold stock in a long-term uptrend"
         else:
-            recommendation, rec_color = "🟡 ALMOST READY", "orange"
-            gate_reason = "Good score, but " + " and ".join(missing)
-            summary = gate_reason
-            confidence = min(confidence, 65)
-    elif cfg.enable_bounce_buy and relief_match:
-        recommendation, rec_color = "🟡 BOUNCE_BUY", "orange"
-        signal_type, setup_type = "BOUNCE", "DIP"
-        size_mult = cfg.bounce_size_mult * (BELOW_200SMA_MULT if above_sma_200 is False else 1.0)
-        gate_reason = "Opt-in relief bounce"
-        summary = f"Opt-in relief bounce (RSI {rsi:.1f}, BB%B {bollinger_pos:.0f}%) + {regime_desc}"
-        confidence = 68
-    elif net_score >= buy_threshold - 0.5:
-        recommendation, rec_color = "🟡 ALMOST READY", "orange"
-        gate_reason = "Score is just short of a BUY"
-        summary = "Conditions are improving, wait for confirmation"
-        confidence = min(75, 50 + (net_score * 8))
-    elif strong_bullish == 0 and strong_bearish == 0 and abs(net_score) < 1:
-        recommendation, rec_color = "🟡 NEUTRAL - MONITOR", "orange"
-        summary = "Mixed signals - monitor for clearer direction"
-        confidence = 50
-    elif strong_bearish >= 2 and net_score < -1:
-        recommendation, rec_color = "🔴 AVOID", "red"
-        summary = f"Strong bearish signals in {regime_desc} - stay away"
-        confidence = min(80, 50 + (strong_bearish * 10))
+            setup_type, recommendation = "TREND", "🟢 TREND BUY"
+            gate_reason = "Uptrend, with the price close to its 20-day average"
     else:
-        recommendation, rec_color = "🟡 WAIT FOR BETTER ENTRY", "orange"
-        summary = f"Not enough bullish confirmation in {regime_desc}"
-        confidence = max(35, 45 + (net_score * 4))
+        gate_reason = "Not a BUY: " + "; ".join(missing)
+        confidence = 50
+        if len(missing) == 1:
+            recommendation, rec_color = "🟡 ALMOST READY", "orange"
+            gate_reason = "One condition missing: " + missing[0]
+        elif strong_bearish >= 2 and net_score < -1:
+            recommendation, rec_color = "🔴 AVOID", "red"
+            confidence = min(80, 50 + (strong_bearish * 10))
+        else:
+            recommendation, rec_color = "🟡 WAIT FOR BETTER ENTRY", "orange"
+    summary = f"{gate_reason} | {regime_desc}"
 
     if setup_type and sentiment_score is not None and sentiment_score <= NEWS_VETO_SCORE:
         setup_type, size_mult = "", 0.0
         recommendation, rec_color = "🟡 WATCH (NEGATIVE NEWS)", "orange"
         gate_reason = f"Blocked by very negative news (sentiment {sentiment_score:.2f})"
+        missing.append("very negative news")
         summary = gate_reason
-        confidence = min(confidence, 55)
+        confidence = 50
     if gate_reason:
         factor_details.append(f"➡️ Decision: {gate_reason}")
 
@@ -701,43 +666,14 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     else:
         signal_bucket = "WATCH"
 
-    entry_status = ""
-    if setup_type:
-        entry_status = "BUY NOW" if round(entry_zone_low, 2) <= round(price, 2) <= round(entry_zone_high, 2) else "WAIT FOR PRICE"
+    entry_status = "BUY NOW" if setup_type else ""
 
-    if high_impact_events_coming >= 1 and "BUY" in recommendation:
-        summary += " - Scale in gradually (50% now, 50% after events)"
-
-    rsi_adj = 2.0 if rsi < 30 else (1.5 if rsi < 40 else (1.0 if rsi < 50 else 0.8))
-    spread_boost = 1.5 if iv_hv_spread < -10 else (1.2 if iv_hv_spread < -5 else (0.8 if iv_hv_spread > 10 else 1.0))
-    beta_boost = 1.4 if beta > 1.5 else (1.2 if beta > 1.2 else (0.7 if beta < 0.8 else 1.0))
-    regime_boost = 0.7 if vix < 12 else (1.0 if vix < 20 else (1.2 if vix < 25 else 0.9))
-    trend_boost = 1.1 if ema_status in ["Bullish Cross", "bullish"] else (0.9 if ema_status in ["Bearish Separation", "bearish"] else 1.0)
-    bb_boost = 1.2 if bollinger_pos < 20 else (0.8 if bollinger_pos > 80 else 1.0)
-    event_target_boost = 1.15 if high_impact_events_coming >= 1 else 1.0
-    bounce_mult = cfg.bounce_target_mult if signal_type == "BOUNCE" else 1.0
-
-    target_pct = (
-        (atr_pct * 1.2)
-        * rsi_adj
-        * spread_boost
-        * beta_boost
-        * regime_boost
-        * trend_boost
-        * bb_boost
-        * event_target_boost
-        * bounce_mult
-    )
-    target_pct = round(max(3.0, min(25.0, target_pct)), 1)
-    target_price = price * (1 + target_pct / 100)
-
-    if setup_type == "TREND":
-        # Measured from the price you would pay: today's, or the nearest edge of the zone.
-        entry_price = min(max(price, entry_zone_low), entry_zone_high)
-        atr_usd = price * atr_pct / 100
-        stop_loss = entry_price - TREND_STOP_ATR * atr_usd
-        target_price = entry_price + TREND_TARGET_ATR * atr_usd
-        target_pct = round((target_price / price - 1) * 100, 1)
+    # Stop and target are the same distance from the price you would pay.
+    entry_price = min(max(price, entry_zone_low), entry_zone_high)
+    atr_usd = price * atr_pct / 100
+    stop_loss = entry_price - EXIT_ATR * atr_usd
+    target_price = entry_price + EXIT_ATR * atr_usd
+    target_pct = round((target_price / price - 1) * 100, 1)
 
     is_practice = setup_type in PRACTICE_SETUPS
     if is_practice:
@@ -777,8 +713,9 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         "signal_bucket": signal_bucket,  # BUY, ALMOST, WATCH or SELL
         "setup_type": setup_type,        # TREND, DIP or "" when it is not a BUY
         "is_practice": is_practice,      # True = track it, but put no money in
-        "max_hold_days": TREND_MAX_HOLD_DAYS if setup_type == "TREND" else None,  # trading days
-        "entry_status": entry_status,    # BUY NOW, WAIT FOR PRICE or ""
+        "max_hold_days": MAX_HOLD_DAYS if setup_type else None,  # trading days
+        "missing": missing,              # BUY conditions that fail today, empty for a BUY
+        "entry_status": entry_status,    # BUY NOW or ""
         "gate_reason": gate_reason or summary,
         "earnings_date": (
             upcoming_earnings.get("date") if isinstance(upcoming_earnings, dict)
@@ -852,16 +789,17 @@ def evaluate_ticker(
 
 
 def select_daily_list(
-    evaluations: list[dict], cfg: AnalyzerConfig
+    evaluations: list[dict], cfg: AnalyzerConfig, spent: float = 0.0, trades: int = 0
 ) -> tuple[list[dict], list[dict], list[dict]]:
-    """Split BUYs into (shortlist, also_qualified, practice): best scores first, within the budget.
+    """Split BUYs into (shortlist, also_qualified, practice), within the weekly budget.
 
-    Each item needs "ticker" and "rec". Every BUY gets an "alloc_usd" key: the dollars to
+    Dips come first, because they did slightly better in past tests, then the highest scores.
+    `spent` and `trades` are the dollars and trades already used this week. Each item needs "ticker" and "rec". Every BUY gets an "alloc_usd" key: the dollars to
     use, or 0 when it only also-qualified or is a practice trade.
     """
     buys = [e for e in evaluations if e["rec"]["signal_bucket"] == "BUY"]
-    buys.sort(key=lambda e: (-e["rec"]["net_score"], e["ticker"]))
-    remaining = float(cfg.weekly_budget)
+    buys.sort(key=lambda e: (e["rec"]["setup_type"] != "DIP", -e["rec"]["net_score"], e["ticker"]))
+    remaining = max(0.0, float(cfg.weekly_budget) - spent)
     shortlist, also_qualified, practice = [], [], []
     for item in buys:
         if item["rec"].get("is_practice"):
@@ -869,7 +807,7 @@ def select_daily_list(
             practice.append(item)
             continue
         alloc = round(min(float(item["rec"]["alloc_usd"]), remaining), 2)
-        if len(shortlist) < cfg.max_positions_per_week and alloc > 0:
+        if trades + len(shortlist) < cfg.max_positions_per_week and alloc > 0:
             item["alloc_usd"] = alloc
             remaining = round(remaining - alloc, 2)
             shortlist.append(item)

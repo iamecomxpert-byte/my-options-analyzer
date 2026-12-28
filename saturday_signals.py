@@ -110,7 +110,11 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
     shortlist, also_qualified, practice = select_daily_list(evaluations, cfg)
     for item in shortlist:
         item["row"]["Alloc_USD"] = item["alloc_usd"]
-        item["row"]["Reason"] = f"{item['rec']['entry_status']} | {item['row']['Reason']}"
+        rec = item["rec"]
+        item["row"]["Reason"] = (
+            f"{rec['entry_status']} | Target {rec['target_price']} | "
+            f"Close after {rec['max_hold_days']} trading days | {item['row']['Reason']}"
+        )
     for item in also_qualified:
         item["row"]["Reason"] = f"Also qualified, outside the shortlist | {item['row']['Reason']}"
 
@@ -125,7 +129,7 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
 
     # Shortlist first, then other BUYs, almost ready and the rest
     order = {"BUY": 0, "ALMOST": 1}
-    rows.sort(key=lambda r: (order.get(r["bucket"], 2), r["Alloc_USD"] <= 0, r.get("practice", False), -r["score"], r["Ticker"]))
+    rows.sort(key=lambda r: (order.get(r["bucket"], 2), r["Alloc_USD"] <= 0, r.get("practice", False), r.get("Setup_Type") != "DIP", -r["score"], r["Ticker"]))
     return rows
 
 
@@ -166,8 +170,7 @@ def main():
     spy_returns, vix = fetch_market_context()
 
     cfg = AnalyzerConfig(
-        enable_bounce_buy=False,
-        weekly_budget=1000.0,
+        weekly_budget=500.0,
         max_positions_per_week=2,
         proxy_mode=True,
         require_exit_alarms=True,
@@ -223,6 +226,7 @@ def main():
     {html_table("🔵 Practice Trades ($0, no money in)", practice_rows)}
     {html_table("🟡 Almost Ready", almost_rows)}
     {html_table("⚪ Watch / Avoid", watch_rows)}
+    <p><i>Prices are Friday's close. Check Monday's daily email before you buy.</i></p>
     <p><i>Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position.</i></p>
     """
 
@@ -238,6 +242,7 @@ def main():
         text_lines.extend(f"- {r['Ticker']}: {r['Signal']} | {r['Reason']}" for r in items)
         if not items:
             text_lines.append("- None")
+    text_lines.extend(["", "Prices are Friday's close. Check Monday's daily email before you buy."])
     text_body = "\n".join(text_lines)
 
     send_email(subject, html_body, text_body)
