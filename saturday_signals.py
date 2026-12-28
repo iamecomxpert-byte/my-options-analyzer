@@ -175,16 +175,19 @@ def build_rows(watchlist: list[dict], cfg: AnalyzerConfig) -> list[list]:
             print(f"Skipping {ticker}: insufficient price history.")
             continue
 
-        gate = evaluate_trend_gates(ticker)
-        payload.update({
-            "sma_200": gate["sma_200"],
-            "above_sma_200": gate["above_sma_200"],
-            "dist_sma_200_pct": gate["dist_sma_200_pct"],
-            "vol_ratio_20d": gate["vol_ratio_20d"],
-            "extended_no_vol_confirm": gate["extended_no_vol_confirm"],
-            "gate_status": gate["gate_status"],
-        })
         payload, rec = result
+
+        gate = evaluate_trend_gates(ticker)
+        if isinstance(payload, dict):
+            payload.update({
+                "sma_200": gate["sma_200"],
+                "above_sma_200": gate["above_sma_200"],
+                "dist_sma_200_pct": gate["dist_sma_200_pct"],
+                "vol_ratio_20d": gate["vol_ratio_20d"],
+                "extended_no_vol_confirm": gate["extended_no_vol_confirm"],
+                "gate_status": gate["gate_status"],
+            })
+            
         if ticker == "AAPL":
             print("DEBUG_SAT_PAYLOAD:", payload)
             print("DEBUG_SAT_REC:", rec)
