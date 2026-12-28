@@ -48,6 +48,9 @@ class DecisionRules(unittest.TestCase):
         waiting = decide(ema20=95.0)  # zone 95 to 97, so measured from 97
         self.assertEqual((waiting["stop_loss"], waiting["target_price"]), (93.0, 109.0))
 
+    def test_price_equal_to_the_zone_edge_in_cents_is_buy_now(self):
+        self.assertEqual(decide(price=102.004, ema20=99.963)["entry_status"], "BUY NOW")
+
     def test_dip_stop_and_target_are_unchanged(self):
         rec = decide(**OVERSOLD)
         self.assertEqual((rec["stop_loss"], rec["target_price"], rec["max_hold_days"]), (92.0, 106.2, None))

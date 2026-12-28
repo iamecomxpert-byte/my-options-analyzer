@@ -651,7 +651,7 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         elif not missing:
             setup_type, recommendation, rec_color = "TREND", "🟢 TREND BUY", "green"
             if TREND_IS_PRACTICE:
-                recommendation = "🔵 TREND BUY (PRACTICE)"
+                recommendation, rec_color = "🔵 TREND BUY (PRACTICE)", "orange"
             size_mult = 0.50 if beta > 1.5 or high_impact_events_coming >= 2 else 1.0
             gate_reason = "Good score in an uptrend"
             summary = f"{gate_reason} | {regime_desc}"
@@ -705,7 +705,7 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
 
     entry_status = ""
     if setup_type:
-        entry_status = "BUY NOW" if entry_zone_low <= price <= entry_zone_high else "WAIT FOR PRICE"
+        entry_status = "BUY NOW" if round(entry_zone_low, 2) <= round(price, 2) <= round(entry_zone_high, 2) else "WAIT FOR PRICE"
 
     if high_impact_events_coming >= 1 and "BUY" in recommendation:
         summary += " - Scale in gradually (50% now, 50% after events)"
