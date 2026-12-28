@@ -16,7 +16,7 @@ st.set_page_config(page_title="Analyst Pro Options Suite v7", layout="wide")
 
 from option_value import best_by_result, cautious_volatility, describe_result, expected_result
 from daily_list import (
-    DEFAULT_TICKERS, as_table, build_rows, caution, clean_tickers, evaluate_list, headline, parse_watchlist,
+    DEFAULT_TICKERS, MAX_TYPED, as_table, build_rows, caution, clean_tickers, evaluate_list, headline, parse_watchlist,
     parse_week_usage,
 )
 from strategy_summary import build_summary, parse_saturday_rows, read_sheet_values, render_summary
@@ -104,7 +104,10 @@ def show_my_stocks(cfg):
             "error": "Your Google Sheet could not be read, so type your tickers.",
         }.get(status, "Your Watchlist sheet has no active stocks, so type your tickers."))
         typed = st.text_area("Tickers", st.query_params.get("tickers", ", ".join(DEFAULT_TICKERS)), height=68)
-        stocks = [{"ticker": t} for t in clean_tickers(typed)]
+        tickers = clean_tickers(typed)
+        if len(tickers) > MAX_TYPED:
+            st.warning(f"Only the first {MAX_TYPED} of your {len(tickers)} tickers will be checked.")
+        stocks = [{"ticker": t} for t in tickers[:MAX_TYPED]]
 
     if st.button("🔄 Check my stocks now", type="primary", disabled=not stocks):
         if status != "ok":

@@ -84,8 +84,7 @@ class Rows(unittest.TestCase):
         self.assertIn("already have a trade", next(r for r in rows if r["ticker"] == "A")["label"])
 
     def test_data_gaps_are_shown(self):
-        item = stock("A", "BUY", 2, earnings_days_until=None)
-        item["payload"]["pcr"] = 0.85
+        item = stock("A", "BUY", 2, earnings_days_until=None, options_loaded=False)
         note = dl.build_rows([item], CFG)[0]["note"]
         self.assertIn("No earnings date", note)
         self.assertIn("score is incomplete", note)
@@ -105,6 +104,10 @@ class Inputs(unittest.TestCase):
             ["nvda", "Yes", "ENTERED", "$1,100.50", "1300"], ["MSFT", "No", "", "", ""], ["AAPL", "yes", "WATCH"],
         ])
         self.assertEqual([(s["ticker"], s["owned"], s["stop"]) for s in found], [("NVDA", True, 1100.5), ("AAPL", False, None)])
+
+    def test_long_watchlists_are_not_cut(self):
+        rows = [["Ticker", "Active (Yes/No)"]] + [[f"T{i}", "Yes"] for i in range(150)]
+        self.assertEqual(len(dl.parse_watchlist(rows)), 150)
 
     def test_week_usage_reads_the_sheet_rows(self):
         head = ["Ticker", "Traded", "Entry_Date", "Exit_Date", "Exit_Price", "Invested_USD"]
