@@ -257,7 +257,7 @@ def main():
     <ul>{fmt_list(new_buys, "No BUY signals today.")}</ul>
     <h3>🟢 Also Qualified</h3>
     <ul>{fmt_list(other_buys, "None.")}</ul>
-    <h3>🔵 Practice Trades (Trend BUY, $0)</h3>
+    <h3>🔵 Practice Trades ($0, no money in)</h3>
     <ul>{fmt_list(practice_buys, "None.")}</ul>
     <h3>🟡 Almost Ready</h3>
     <ul>{fmt_list(almost_ready, "None.")}</ul>
@@ -271,7 +271,7 @@ def main():
         f"EXIT ALERTS:\n" + ("\n".join(exit_alerts) or "None") + "\n\n"
         f"TODAY'S BUY LIST:\n" + ("\n".join(new_buys) or "None") + "\n\n"
         f"ALSO QUALIFIED:\n" + ("\n".join(other_buys) or "None") + "\n\n"
-        f"PRACTICE TRADES (TREND BUY, $0):\n" + ("\n".join(practice_buys) or "None") + "\n\n"
+        f"PRACTICE TRADES ($0, NO MONEY IN):\n" + ("\n".join(practice_buys) or "None") + "\n\n"
         f"ALMOST READY:\n" + ("\n".join(almost_ready) or "None") + "\n\n"
         f"WATCHLIST:\n" + ("\n".join(watchlist_summary) or "None") + "\n\n"
         f"Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position."

@@ -15,7 +15,7 @@ DECISION_EXPIRY_DAYS = 90       # every decision uses the option expiry nearest 
 NEAR_HIGH_PCT = -3.0            # "near the 52-week high" = within 3%
 MIN_VOLUME_RATIO = 1.15         # volume needed to confirm a move near the high
 NEWS_VETO_SCORE = -0.5          # news sentiment at or below this blocks a BUY
-TREND_IS_PRACTICE = True        # Trend BUYs are $0 practice trades until the scoring is improved
+PRACTICE_SETUPS = ("TREND", "DIP")  # these BUYs are $0 practice trades until a better score passes testing
 TREND_STOP_ATR = 2.0            # Trend BUY stop: this many typical days' moves (ATR) below entry
 TREND_TARGET_ATR = 6.0          # Trend BUY target: this many above entry
 TREND_MAX_HOLD_DAYS = 60        # close a Trend trade still open after this many trading days
@@ -650,8 +650,6 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
             summary = f"{gate_reason} | {regime_desc}"
         elif not missing:
             setup_type, recommendation, rec_color = "TREND", "🟢 TREND BUY", "green"
-            if TREND_IS_PRACTICE:
-                recommendation, rec_color = "🔵 TREND BUY (PRACTICE)", "orange"
             size_mult = 0.50 if beta > 1.5 or high_impact_events_coming >= 2 else 1.0
             gate_reason = "Good score in an uptrend"
             summary = f"{gate_reason} | {regime_desc}"
@@ -741,9 +739,10 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         target_price = entry_price + TREND_TARGET_ATR * atr_usd
         target_pct = round((target_price / price - 1) * 100, 1)
 
-    is_practice = setup_type == "TREND" and TREND_IS_PRACTICE
+    is_practice = setup_type in PRACTICE_SETUPS
     if is_practice:
         size_mult = 0.0
+        recommendation, rec_color = f"🔵 {setup_type} BUY (PRACTICE)", "orange"
 
     base_alloc = cfg.weekly_budget / max(1, cfg.max_positions_per_week)
     alloc_usd = base_alloc * size_mult

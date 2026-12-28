@@ -116,10 +116,11 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
 
     for item in practice:
         rec = item["rec"]
+        hold = f"Close after {rec['max_hold_days']} trading days | " if rec["max_hold_days"] else ""
         item["row"]["practice"] = True
         item["row"]["Reason"] = (
             f"Practice trade, no money | {rec['entry_status']} | Target {rec['target_price']} | "
-            f"Close after {rec['max_hold_days']} trading days | {item['row']['Reason']}"
+            f"{hold}{item['row']['Reason']}"
         )
 
     # Shortlist first, then other BUYs, almost ready and the rest
@@ -219,7 +220,7 @@ def main():
     <p><b>VIX:</b> {vix:.1f} | <b>Weekly Budget:</b> ${cfg.weekly_budget:.0f}</p>
     {html_table("🟢 BUY List", buy_rows)}
     {html_table("🟢 Also Qualified", other_rows)}
-    {html_table("🔵 Practice Trades (Trend BUY, $0)", practice_rows)}
+    {html_table("🔵 Practice Trades ($0, no money in)", practice_rows)}
     {html_table("🟡 Almost Ready", almost_rows)}
     {html_table("⚪ Watch / Avoid", watch_rows)}
     <p><i>Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position.</i></p>
