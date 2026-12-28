@@ -591,12 +591,22 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         summary = f"Not enough bullish confirmation in {regime_desc}"
         confidence = max(35, 45 + (net_score * 4))
 
+    # 200-SMA sizing modifier (starter 0.5x on pullback/relief BUY; WATCH on non-pullback below 200SMA)
+    sma_200_mult = 1.0
     if above_sma_200 is False and "BUY" in recommendation:
-        recommendation, rec_color = "🟡 WATCH (BELOW 200SMA)", "orange"
-        signal_type = "TREND"
-        summary = f"Blocked fresh BUY: price below 200-SMA ({sma_200}) — wait for reclaim"
-        confidence = min(confidence, 55)
-        factor_details.append(f"⛔ 200-SMA Gate: Below ${sma_200} (no fresh BUY)")
+        is_pullback_setup = (signal_type == "BOUNCE") or (rsi < 45.0) or (bollinger_pos < 35.0)
+        if is_pullback_setup:
+            sma_200_mult = 0.5
+            recommendation = f"{recommendation} (0.5x 200SMA)"
+            summary = f"Below 200-SMA ({sma_200}) — 0.5x starter size; {summary}"
+            factor_details.append(f"🟡 200-SMA Sizing: Below ${sma_200} (0.5x starter)")
+        else:
+            sma_200_mult = 0.0
+            recommendation, rec_color = "🟡 WATCH (BELOW 200SMA)", "orange"
+            signal_type = "TREND"
+            summary = f"Below 200-SMA ({sma_200}) without pullback setup — WATCH (0x size)"
+            confidence = min(confidence, 55)
+            factor_details.append(f"⛔ 200-SMA Sizing: Below ${sma_200} (0x size)")
     elif gate_status == "WAIT_FOR_CONFIRMATION" and recommendation in ("🟢 BUY", "🟢 STRONG BUY"):
         recommendation, rec_color = "🟡 LEANING BUY - WAIT", "orange"
         summary = f"Extended near highs without volume confirmation — {summary}"
@@ -630,21 +640,24 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     target_price = price * (1 + target_pct / 100)
 
     base_alloc = cfg.weekly_budget / max(1, cfg.max_positions_per_week)
-    if "AVOID" in recommendation:
+    if "AVOID" in recommendation or sma_200_mult == 0.0:
         alloc_usd = 0.0
         position_size, position_emoji = "Stand Aside ($0)", "🔴"
     elif signal_type == "BOUNCE":
-        alloc_usd = base_alloc * cfg.bounce_size_mult
+        alloc_usd = base_alloc * cfg.bounce_size_mult * sma_200_mult
         position_size, position_emoji = f"Half Bounce (${alloc_usd:.0f})", "🟡"
     elif beta > 1.5:
-        alloc_usd = base_alloc * 0.50
+        alloc_usd = base_alloc * 0.50 * sma_200_mult
         position_size, position_emoji = f"Quarter/Reduced (${alloc_usd:.0f})", "🟡"
     elif high_impact_events_coming >= 2:
-        alloc_usd = base_alloc * 0.50
+        alloc_usd = base_alloc * 0.50 * sma_200_mult
         position_size, position_emoji = f"Reduced Event Risk (${alloc_usd:.0f})", "🔴"
     else:
-        alloc_usd = base_alloc
-        position_size, position_emoji = f"Full (${alloc_usd:.0f})", "🟢"
+        alloc_usd = base_alloc * sma_200_mult
+        position_size, position_emoji = (
+            f"Starter 0.5x (${alloc_usd:.0f})" if sma_200_mult < 1.0 else f"Full (${alloc_usd:.0f})",
+            "🟡" if sma_200_mult < 1.0 else "🟢",
+        )
 
     est_shares = int(alloc_usd // price) if (price > 0 and alloc_usd > 0) else 0
 
@@ -728,7 +741,7 @@ def combine_two_keys(
     ema_bearish = "BEAR" in (ema_status or "").upper()
     sent_veto = sentiment_score is not None and sentiment_score <= -0.5
 
-    if gate in ("BELOW_200SMA", "FAIL") or sat_b == "WATCH":
+    if gate == "FAIL" or sat_b == "WATCH":
         return {
             "final_rec": sat_rec or "🟡 WATCH (BELOW 200SMA)",
             "final_bucket": "WATCH",
@@ -776,6 +789,14 @@ def combine_two_keys(
 
     caps = [a for a in (sat_alloc, ui_alloc) if a is not None and a >= 0]
     final_alloc = round(min(caps), 2) if caps else 0.0
+    if gate == "BELOW_200SMA":
+        final_alloc = round(final_alloc * 0.5, 2)
+        return {
+            "final_rec": "🟢 BUY (0.5x 200SMA)",
+            "final_bucket": "BUY",
+            "final_alloc": final_alloc,
+            "reason": "Aligned (200SMA 0.5x starter)",
+        }
     return {
         "final_rec": "🟢 BUY",
         "final_bucket": "BUY",
