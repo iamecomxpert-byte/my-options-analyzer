@@ -11,6 +11,7 @@ from google.oauth2.service_account import Credentials
 
 import practice_results
 import trade_log
+from option_value import SELL_BEFORE_DAYS
 from analysis_engine import (
     MAX_HOLD_DAYS,
     AnalyzerConfig,
@@ -243,6 +244,20 @@ def main():
         print(f"Could not check the time limit: {type(exc).__name__}")
         watchlist_summary.append("The time limit on open trades could not be checked today.")
 
+    try:
+        for ticker, expiry, days_left in trade_log.options_to_sell(
+            sheet.spreadsheet, datetime.utcnow().date(), SELL_BEFORE_DAYS
+        ):
+            if expiry is None:
+                watchlist_summary.append(f"{ticker} option: no Option_Expiry date in the sheet, so no sell reminder")
+            elif days_left < 0:
+                exit_alerts.append(f"{ticker}: OPTION EXPIRED on {expiry}. Fill in its exit in the sheet")
+            else:
+                exit_alerts.append(f"{ticker}: SELL OPTION, it expires on {expiry} ({days_left} days left)")
+    except Exception as exc:  # must not stop the email
+        print(f"Could not check option expiry dates: {type(exc).__name__}")
+        watchlist_summary.append("Option expiry dates could not be checked today, so check them yourself.")
+
     # Write updates back to Watchlist in one request, because Google allows only about
     # 60 separate changes a minute
     cells = [(row_num, col[name], value) for row_num, name, value in updates if name in col]
@@ -285,7 +300,7 @@ def main():
     html_body = f"""
     <h2>Daily Options &amp; Entry Tracker ({today_str})</h2>
     <p><b>VIX:</b> {vix:.1f}</p>
-    <h3>🚨 Exit Alerts (Stop Loss / Target Hit / Time Limit)</h3>
+    <h3>🚨 Exit Alerts (Stop Loss / Target Hit / Time Limit / Option Expiry)</h3>
     <ul>{fmt_list(exit_alerts, "No exit triggers hit today.")}</ul>
     <h3>🟢 Today's BUY List (up to {cfg.max_positions_per_week} new trades and ${cfg.weekly_budget:.0f} a week)</h3>
     <p>{limit_note}</p>

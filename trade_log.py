@@ -21,7 +21,7 @@ SIGNAL_COLUMNS = [
 # Filled in by you
 TRADE_COLUMNS = [
     "Traded", "Instrument", "Entry_Date", "Entry_Price", "Quantity",
-    "Exit_Date", "Exit_Price", "Exit_Reason",
+    "Exit_Date", "Exit_Price", "Exit_Reason", "Option_Expiry",
 ]
 # Worked out by the sheet
 RESULT_COLUMNS = ["Invested_USD", "PnL_USD", "PnL_Pct", "Result"]
@@ -135,7 +135,7 @@ def _format_columns(spreadsheet, ws, headers, names):
                 },
                 "showCustomUi": True, "strict": True,
             }}})
-        elif name in ("Entry_Date", "Exit_Date"):
+        elif name in ("Entry_Date", "Exit_Date", "Option_Expiry"):
             requests.append({"setDataValidation": {"range": cells, "rule": {
                 "condition": {"type": "DATE_IS_VALID"}, "strict": True,
             }}})
@@ -147,6 +147,7 @@ def _format_columns(spreadsheet, ws, headers, names):
             "Practice_Exit_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
             "Entry_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
             "Exit_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
+            "Option_Expiry": {"type": "DATE", "pattern": "yyyy-mm-dd"},
         }.get(name)
         if number_format:
             requests.append({"repeatCell": {
@@ -276,6 +277,26 @@ def overdue_trades(spreadsheet, today, max_days):
         if held >= max_days:
             overdue.append((cell["Ticker"], entered, held))
     return overdue
+
+
+def options_to_sell(spreadsheet, today, days_before):
+    """Open options close to expiry, as (ticker, expiry date, days left), soonest first.
+
+    The date and days are None when you haven't filled in Option_Expiry.
+    """
+    ws, col = open_signals_tab(spreadsheet)
+    found = []
+    for row in ws.get_all_values(value_render_option="UNFORMATTED_VALUE")[1:]:
+        cell = {name: _get_cell(row, col[name]) for name in ("Ticker", *TRADE_COLUMNS)}
+        is_open = cell["Exit_Date"] == "" and cell["Exit_Price"] == ""
+        if str(cell["Traded"]).strip().upper() != "YES" or not is_option(cell["Instrument"]) or not is_open:
+            continue
+        expiry = to_date(cell["Option_Expiry"])
+        if expiry is None:
+            found.append((cell["Ticker"], None, None))
+        elif (expiry - today).days <= days_before:
+            found.append((cell["Ticker"], expiry, (expiry - today).days))
+    return sorted(found, key=lambda f: (f[1] is None, f[1] or today, f[0]))
 
 
 def week_usage(spreadsheet, today):
