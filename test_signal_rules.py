@@ -49,7 +49,7 @@ class DecisionRules(unittest.TestCase):
 
     def test_same_exits_for_both(self):
         for rec in (decide(), decide(**OVERSOLD)):  # price 100, one ATR is $2
-            self.assertEqual((rec["stop_loss"], rec["target_price"], rec["max_hold_days"]), (94.0, 106.0, 40))
+            self.assertEqual((rec["stop_loss"], rec["target_price"], rec["max_hold_days"]), (90.0, 110.0, 90))
 
     def test_each_missing_condition_blocks_a_buy(self):
         for change, words in (
@@ -242,7 +242,7 @@ class DailyEmail(unittest.TestCase):
         self.assertIn("2 BUY / 2 EXIT", subject)
         self.assertIn("This week so far: 0 of 2 trades, $0 of $500.", buys)
         self.assertIn("DIP: 🟢 DIP BUY | BUY NOW | $250", buys)
-        self.assertIn("Close after 40 trading days", buys)
+        self.assertIn("Close after 90 trading days", buys)
         self.assertIn("T1: 🟢 TREND BUY | BUY NOW | $0 (outside", text)
         self.assertIn("OWN: STOP HIT", text)  # still sent although BAD failed
         self.assertIn("SLOW: TIME LIMIT", text)
@@ -277,7 +277,7 @@ class SaturdayEmail(unittest.TestCase):
             rows = saturday_signals.build_rows(NAMES, CFG, None, 16.0, "2026-12-28")
         self.assertEqual([r["Ticker"] for r in rows[:4]], ["DIP", "T2", "T1", "ALM"])
         self.assertEqual([r["Alloc_USD"] for r in rows[:4]], [250.0, 250.0, 0.0, 0.0])
-        self.assertIn("Target 106.0 | Close after 40 trading days", rows[0]["Reason"])
+        self.assertIn("Target 110.0 | Close after 90 trading days", rows[0]["Reason"])
         self.assertEqual({r["Ticker"]: r["Signal"] for r in rows}["BAD"], "NO_DATA")
 
 

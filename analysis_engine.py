@@ -17,11 +17,11 @@ NEAR_HIGH_PCT = -3.0            # "near the 52-week high" = within 3%
 MIN_VOLUME_RATIO = 1.15         # volume needed to confirm a move near the high
 NEWS_VETO_SCORE = -0.5          # news sentiment at or below this blocks a BUY
 PRACTICE_SETUPS = ()            # setups listed here ("TREND", "DIP") are shown as $0 practice trades
-EXIT_ATR = 3.0                  # stop and target: this many typical days' moves (ATR) from entry
-MAX_HOLD_DAYS = 40              # close a trade still open after this many trading days
+EXIT_ATR = 5.0                  # stop and target: this many typical days' moves (ATR) from entry
+MAX_HOLD_DAYS = 90              # close a trade still open after this many trading days
 EARNINGS_BLOCK_DAYS = 7         # no new BUY when earnings are this close (not tested on past prices)
 RETRY_SECONDS = 2               # wait before asking Yahoo a second time
-BUY_WIN_RATE = 56               # % of past trades that won under this rule, large companies 2016-2026
+BUY_WIN_RATE = 59               # % of past trades that won under this rule, large companies 2016-2026
 
 
 @dataclass
