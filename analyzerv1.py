@@ -2475,8 +2475,6 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
             o3.caption("All of it, if the stock falls far enough")
             o4.metric("Sell by", f"{sell_date:%d %b %Y}")
             o4.caption(f"{SELL_BEFORE_DAYS} days before it expires. No target or stop.")
-            if option_pick["cost"] > weekly_budget:
-                st.markdown(f"⚠️ This costs more than your whole weekly budget of \\${weekly_budget:,.0f}.")
             show_option_results(option_pick)
         st.caption(
             "In past-price tests, options picked this way lost more than 15% in about 41 to 45 of every 100 trades, and those lost about 70% on average. "
