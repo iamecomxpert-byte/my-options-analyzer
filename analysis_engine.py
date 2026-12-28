@@ -15,6 +15,10 @@ DECISION_EXPIRY_DAYS = 90       # every decision uses the option expiry nearest 
 NEAR_HIGH_PCT = -3.0            # "near the 52-week high" = within 3%
 MIN_VOLUME_RATIO = 1.15         # volume needed to confirm a move near the high
 NEWS_VETO_SCORE = -0.5          # news sentiment at or below this blocks a BUY
+TREND_IS_PRACTICE = True        # Trend BUYs are $0 practice trades until the scoring is improved
+TREND_STOP_ATR = 2.0            # Trend BUY stop: this many typical days' moves (ATR) below entry
+TREND_TARGET_ATR = 6.0          # Trend BUY target: this many above entry
+TREND_MAX_HOLD_DAYS = 60        # close a Trend trade still open after this many trading days
 DIP_SIZE_MULT = 0.50            # Dip BUY = half size
 BELOW_200SMA_MULT = 0.50        # ...halved again below the 200-day average
 
@@ -646,6 +650,8 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
             summary = f"{gate_reason} | {regime_desc}"
         elif not missing:
             setup_type, recommendation, rec_color = "TREND", "🟢 TREND BUY", "green"
+            if TREND_IS_PRACTICE:
+                recommendation = "🔵 TREND BUY (PRACTICE)"
             size_mult = 0.50 if beta > 1.5 or high_impact_events_coming >= 2 else 1.0
             gate_reason = "Good score in an uptrend"
             summary = f"{gate_reason} | {regime_desc}"
@@ -727,10 +733,24 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     target_pct = round(max(3.0, min(25.0, target_pct)), 1)
     target_price = price * (1 + target_pct / 100)
 
+    if setup_type == "TREND":
+        # Measured from the price you would pay: today's, or the nearest edge of the zone.
+        entry_price = min(max(price, entry_zone_low), entry_zone_high)
+        atr_usd = price * atr_pct / 100
+        stop_loss = entry_price - TREND_STOP_ATR * atr_usd
+        target_price = entry_price + TREND_TARGET_ATR * atr_usd
+        target_pct = round((target_price / price - 1) * 100, 1)
+
+    is_practice = setup_type == "TREND" and TREND_IS_PRACTICE
+    if is_practice:
+        size_mult = 0.0
+
     base_alloc = cfg.weekly_budget / max(1, cfg.max_positions_per_week)
     alloc_usd = base_alloc * size_mult
     if not setup_type:
         position_size, position_emoji = "No position ($0)", "🔴" if signal_bucket == "SELL" else "🟡"
+    elif is_practice:
+        position_size, position_emoji = "Practice trade ($0)", "🔵"
     elif size_mult >= 1.0:
         position_size, position_emoji = f"Full (${alloc_usd:.0f})", "🟢"
     else:
@@ -757,6 +777,8 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         "run_mode": "PROXY_MODE" if cfg.proxy_mode else "LIVE_CATALYSTS",
         "signal_bucket": signal_bucket,  # BUY, ALMOST, WATCH or SELL
         "setup_type": setup_type,        # TREND, DIP or "" when it is not a BUY
+        "is_practice": is_practice,      # True = track it, but put no money in
+        "max_hold_days": TREND_MAX_HOLD_DAYS if setup_type == "TREND" else None,  # trading days
         "entry_status": entry_status,    # BUY NOW, WAIT FOR PRICE or ""
         "gate_reason": gate_reason or summary,
         "earnings_date": (
@@ -830,17 +852,23 @@ def evaluate_ticker(
     return {"payload": payload, "rec": rec}
 
 
-def select_daily_list(evaluations: list[dict], cfg: AnalyzerConfig) -> tuple[list[dict], list[dict]]:
-    """Split BUYs into (shortlist, also_qualified): best scores first, within the budget.
+def select_daily_list(
+    evaluations: list[dict], cfg: AnalyzerConfig
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Split BUYs into (shortlist, also_qualified, practice): best scores first, within the budget.
 
     Each item needs "ticker" and "rec". Every BUY gets an "alloc_usd" key: the dollars to
-    use, or 0 when it only also-qualified.
+    use, or 0 when it only also-qualified or is a practice trade.
     """
     buys = [e for e in evaluations if e["rec"]["signal_bucket"] == "BUY"]
     buys.sort(key=lambda e: (-e["rec"]["net_score"], e["ticker"]))
     remaining = float(cfg.weekly_budget)
-    shortlist, also_qualified = [], []
+    shortlist, also_qualified, practice = [], [], []
     for item in buys:
+        if item["rec"].get("is_practice"):
+            item["alloc_usd"] = 0.0
+            practice.append(item)
+            continue
         alloc = round(min(float(item["rec"]["alloc_usd"]), remaining), 2)
         if len(shortlist) < cfg.max_positions_per_week and alloc > 0:
             item["alloc_usd"] = alloc
@@ -849,4 +877,4 @@ def select_daily_list(evaluations: list[dict], cfg: AnalyzerConfig) -> tuple[lis
         else:
             item["alloc_usd"] = 0.0
             also_qualified.append(item)
-    return shortlist, also_qualified
+    return shortlist, also_qualified, practice

@@ -107,16 +107,24 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
         evaluations.append({"ticker": ticker, "rec": rec, "row": row})
 
     # Rank the BUYs and keep the best few that fit the budget
-    shortlist, also_qualified = select_daily_list(evaluations, cfg)
+    shortlist, also_qualified, practice = select_daily_list(evaluations, cfg)
     for item in shortlist:
         item["row"]["Alloc_USD"] = item["alloc_usd"]
         item["row"]["Reason"] = f"{item['rec']['entry_status']} | {item['row']['Reason']}"
     for item in also_qualified:
         item["row"]["Reason"] = f"Also qualified, outside the shortlist | {item['row']['Reason']}"
 
+    for item in practice:
+        rec = item["rec"]
+        item["row"]["practice"] = True
+        item["row"]["Reason"] = (
+            f"Practice trade, no money | {rec['entry_status']} | Target {rec['target_price']} | "
+            f"Close after {rec['max_hold_days']} trading days | {item['row']['Reason']}"
+        )
+
     # Shortlist first, then other BUYs, almost ready and the rest
     order = {"BUY": 0, "ALMOST": 1}
-    rows.sort(key=lambda r: (order.get(r["bucket"], 2), r["Alloc_USD"] <= 0, -r["score"], r["Ticker"]))
+    rows.sort(key=lambda r: (order.get(r["bucket"], 2), r["Alloc_USD"] <= 0, r.get("practice", False), -r["score"], r["Ticker"]))
     return rows
 
 
@@ -175,12 +183,14 @@ def main():
     added, refreshed, left_alone = trade_log.record_signals(spreadsheet, signal_rows, "Saturday")
 
     buy_rows = [r for r in signal_rows if r["Alloc_USD"] > 0]
-    other_rows = [r for r in signal_rows if r["bucket"] == "BUY" and r["Alloc_USD"] <= 0]
+    other_rows = [r for r in signal_rows if r["bucket"] == "BUY" and r["Alloc_USD"] <= 0 and not r.get("practice")]
+    practice_rows = [r for r in signal_rows if r.get("practice")]
     almost_rows = [r for r in signal_rows if r["bucket"] == "ALMOST"]
     watch_rows = [r for r in signal_rows if r["bucket"] not in ("BUY", "ALMOST")]
 
     subject = (
         f"Saturday Signals ({run_date}) — {len(buy_rows)} BUY / {len(other_rows)} ALSO QUALIFIED / "
+        f"{len(practice_rows)} PRACTICE / "
         f"{len(almost_rows)} ALMOST / {len(watch_rows)} WATCH"
     )
 
@@ -209,6 +219,7 @@ def main():
     <p><b>VIX:</b> {vix:.1f} | <b>Weekly Budget:</b> ${cfg.weekly_budget:.0f}</p>
     {html_table("🟢 BUY List", buy_rows)}
     {html_table("🟢 Also Qualified", other_rows)}
+    {html_table("🔵 Practice Trades (Trend BUY, $0)", practice_rows)}
     {html_table("🟡 Almost Ready", almost_rows)}
     {html_table("⚪ Watch / Avoid", watch_rows)}
     <p><i>Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position.</i></p>
@@ -221,7 +232,7 @@ def main():
         )
     if not buy_rows:
         text_lines.append("- None")
-    for title, items in (("ALSO QUALIFIED", other_rows), ("ALMOST READY", almost_rows), ("WATCH / AVOID", watch_rows)):
+    for title, items in (("ALSO QUALIFIED", other_rows), ("PRACTICE TRADES", practice_rows), ("ALMOST READY", almost_rows), ("WATCH / AVOID", watch_rows)):
         text_lines.extend(["", f"{title}:"])
         text_lines.extend(f"- {r['Ticker']}: {r['Signal']} | {r['Reason']}" for r in items)
         if not items:
