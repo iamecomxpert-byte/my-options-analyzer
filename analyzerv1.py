@@ -15,7 +15,11 @@ warnings.filterwarnings('ignore')
 st.set_page_config(page_title="Analyst Pro Options Suite v7", layout="wide")
 
 from option_value import best_by_result, cautious_volatility, describe_result, expected_result
-from strategy_summary import build_summary, parse_saturday_rows, read_saturday_values, render_summary
+from daily_list import (
+    DEFAULT_TICKERS, as_table, build_rows, caution, clean_tickers, evaluate_list, headline, parse_watchlist,
+    parse_week_usage,
+)
+from strategy_summary import build_summary, parse_saturday_rows, read_sheet_values, render_summary
 from analysis_engine import (
     AnalyzerConfig,
     evaluate_ticker,
@@ -62,24 +66,70 @@ def load_final_decision(ticker, cfg, sentiment_data):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def get_cached_saturday_values(spreadsheet_id, _credentials):
-    """Read the Saturday_Signals tab, kept for 10 minutes. This never writes to the sheet."""
-    return read_saturday_values(_credentials, spreadsheet_id)
+def get_cached_sheet_values(spreadsheet_id, tab, _credentials):
+    """Read one tab of the Google Sheet, kept for 10 minutes. This never writes to the sheet."""
+    return read_sheet_values(_credentials, spreadsheet_id, tab)
 
 
-def load_saturday_signal(ticker):
-    """Return the newest saved Saturday signal for the ticker, or why there isn't one."""
+def load_sheet_tab(tab):
+    """Return (status, rows) for one tab. Status is "ok", "not_connected" or "error"."""
     try:
         credentials = st.secrets.get("GCP_SERVICE_ACCOUNT_JSON")
         spreadsheet_id = st.secrets.get("SHEETS_SPREADSHEET_ID")
     except Exception:
         credentials = spreadsheet_id = None
     if not credentials or not spreadsheet_id:
-        return {"status": "not_connected"}
+        return "not_connected", []
     try:
-        return parse_saturday_rows(get_cached_saturday_values(spreadsheet_id, credentials), ticker)
+        return "ok", get_cached_sheet_values(spreadsheet_id, tab, credentials)
     except Exception:
-        return {"status": "error"}
+        return "error", []
+
+
+def load_saturday_signal(ticker):
+    """Return the newest saved Saturday signal for the ticker, or why there isn't one."""
+    status, values = load_sheet_tab("Saturday_Signals")
+    return parse_saturday_rows(values, ticker) if status == "ok" else {"status": status}
+
+
+def show_my_stocks(cfg):
+    """Today's decision for every stock on the list, closest to a BUY first."""
+    status, values = load_sheet_tab("Watchlist")
+    stocks = parse_watchlist(values)
+    if stocks:
+        st.caption(f"{len(stocks)} active stocks from your Watchlist sheet.")
+    else:
+        st.caption({
+            "not_connected": "Your Google Sheet isn't connected here yet, so type your tickers. Bookmark this page afterwards to keep the list.",
+            "error": "Your Google Sheet could not be read, so type your tickers.",
+        }.get(status, "Your Watchlist sheet has no active stocks, so type your tickers."))
+        typed = st.text_area("Tickers", st.query_params.get("tickers", ", ".join(DEFAULT_TICKERS)), height=68)
+        stocks = [{"ticker": t} for t in clean_tickers(typed)]
+
+    if st.button("🔄 Check my stocks now", type="primary", disabled=not stocks):
+        if status != "ok":
+            st.query_params["tickers"] = ",".join(s["ticker"] for s in stocks)
+        try:
+            with st.spinner(f"Checking {len(stocks)} stocks. This can take a minute..."):
+                log_status, log_values = load_sheet_tab("Saturday_Signals")
+                spent, trades, open_tickers = parse_week_usage(log_values, pd.Timestamp.now(tz="UTC").date())
+                rows = build_rows(evaluate_list(stocks, cfg), cfg, spent, trades, open_tickers)
+            if log_status == "ok":
+                limit = f"You have logged {trades} trade{'s' if trades != 1 else ''} (\\${spent:.0f}) this week, and the amounts allow for that."
+            else:
+                limit = "Your logged trades could not be read, so take off anything you already bought this week."
+            st.session_state.my_stocks = {"rows": rows, "limit": limit, "time": pd.Timestamp.now(tz="Europe/London").strftime("%d %b, %H:%M")}
+        except Exception as exc:
+            st.session_state.my_stocks = None
+            st.error(f"The list could not be checked: {str(exc)[:100]}")
+
+    result = st.session_state.get("my_stocks")
+    if result:
+        st.markdown(f"**{headline(result['rows'])}**")
+        st.markdown(as_table(result["rows"]))
+        st.caption(
+            f"Checked {result['time']} UK time, with the same rules as your emails. {result['limit']} {caution(result['rows'])}"
+        )
 
 
 # --- SIMPLE CACHE FOR AI RESPONSES ---
@@ -1938,6 +1988,10 @@ with t_dashboard:
     mode_label = "PROXY_MODE (Neutral sentiment/PCR defaults)" if cfg.proxy_mode else "LIVE_CATALYSTS"
     st.caption(f"Run Mode: **{mode_label}** | Exit alarms required before entry.")
     
+    _has_ticker = bool(st.session_state.price and st.session_state.expiries)
+    with st.expander("📋 My stocks today: one decision for every stock", expanded=not _has_ticker):
+        show_my_stocks(cfg)
+
     # Only show dashboard if ticker data is available
     if st.session_state.price and st.session_state.expiries:
         S = st.session_state.price
