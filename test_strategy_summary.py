@@ -28,7 +28,7 @@ class SummaryRules(unittest.TestCase):
         self.assertEqual((x["plan"]["shares"], round(x["plan"]["loss"]), round(x["plan"]["gain"])), (3, 37, 15))
         self.assertEqual(x["rows"][2][2], "Same as today")
         self.assertTrue(x["money_buy_now"])
-        self.assertIn("don't prove", x["notes"][0])
+        self.assertIn("didn't beat", x["notes"][0])
         self.assertIn("risk 8.0% to aim for 3.3%", " ".join(x["notes"]))
 
     def test_zero_dollars_is_a_practice_trade(self):

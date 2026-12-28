@@ -12,6 +12,7 @@ import math
 from datetime import date, datetime
 from html import escape
 
+from analysis_engine import BUY_WIN_RATE
 from trade_log import SIGNALS_TAB, to_date
 
 COLORS = {
@@ -133,9 +134,11 @@ def build_summary(rec: dict, price, market: dict, saturday: dict | None = None,
                 if buy_now else
                 f"don't buy at today's price of ${float(price):.2f}. Wait until it is between {zone}, then check this page again."
             )
-            notes.append("This plan is for shares, not options. Past-price tests don't prove this signal will make money, so only use money you can afford to lose.")
+            notes.append("This plan is for shares, not options. "
+                         f"In past-price tests this rule won about {BUY_WIN_RATE}% of trades but didn't beat simply holding the S&P 500, "
+                         "so only use money you can afford to lose.")
             notes.append("The amount is for this stock alone. Count it towards your weekly budget with anything else you buy.")
-        if plan["gain"] < plan["loss"] or plan["gain_pct"] < plan["loss_pct"]:
+        if plan["gain_pct"] < plan["loss_pct"] - 0.1:
             notes.append(f"The stop is further away than the target: you risk {plan['loss_pct']:.1f}% to aim for {plan['gain_pct']:.1f}%.")
         if rec.get("max_hold_days"):
             notes.append(f"If neither the stop nor the target is reached, close it after {int(rec['max_hold_days'])} trading days.")
@@ -215,8 +218,8 @@ def parse_saturday_rows(values: list[list[str]], ticker: str) -> dict:
     return newest or {"status": "none"}
 
 
-def read_saturday_values(credentials_json, spreadsheet_id: str) -> list[list[str]]:
-    """Read the Saturday_Signals tab. The access requested is read-only."""
+def read_sheet_values(credentials_json, spreadsheet_id: str, tab: str = SIGNALS_TAB) -> list[list[str]]:
+    """Read one tab of the Google Sheet. The access requested is read-only."""
     import gspread
     from google.oauth2.service_account import Credentials
 
@@ -226,7 +229,7 @@ def read_saturday_values(credentials_json, spreadsheet_id: str) -> list[list[str
     )
     client = gspread.authorize(creds)
     client.set_timeout(15)
-    return client.open_by_key(spreadsheet_id).worksheet(SIGNALS_TAB).get_all_values()
+    return client.open_by_key(spreadsheet_id).worksheet(tab).get_all_values()
 
 
 def render_summary(st, summary: dict) -> None:
