@@ -10,7 +10,13 @@ import yfinance as yf
 from google.oauth2.service_account import Credentials
 
 import trade_log
-from analysis_engine import AnalyzerConfig, evaluate_ticker, fetch_market_context, select_daily_list
+from analysis_engine import (
+    TREND_MAX_HOLD_DAYS,
+    AnalyzerConfig,
+    evaluate_ticker,
+    fetch_market_context,
+    select_daily_list,
+)
 
 
 # ---------- Google Sheets Helpers ----------
@@ -39,10 +45,15 @@ def describe_buy(ticker: str, rec: dict, live_price: float | None, alloc_usd: fl
     spot = f"${live_price:.2f}" if live_price is not None else "N/A"
     zone = f"{rec['entry_zone_low']}-{rec['entry_zone_high']}"
     action = "BUY NOW" if rec["entry_status"] == "BUY NOW" else f"WAIT for {zone}"
-    size = f"${alloc_usd:.0f}" if alloc_usd > 0 else "$0 (outside today's shortlist)"
+    if rec["is_practice"]:
+        size = "$0 practice"
+    else:
+        size = f"${alloc_usd:.0f}" if alloc_usd > 0 else "$0 (outside today's shortlist)"
+    hold = f" | Close after {rec['max_hold_days']} trading days" if rec["max_hold_days"] else ""
     return (
         f"{ticker}: {rec['recommendation']} | {action} | {size} | Spot: {spot} | "
-        f"Entry: {zone} | Stop: {rec['stop_loss']} | Target: {rec['target_price']} | {rec['gate_reason']}"
+        f"Entry: {zone} | Stop: {rec['stop_loss']} | Target: {rec['target_price']}{hold} | "
+        f"{rec['gate_reason']}"
     )
 
 
@@ -173,13 +184,14 @@ def main():
             watchlist_summary.append(line)
 
     # Rank the BUYs and keep the best few that fit the budget
-    shortlist, also_qualified = select_daily_list(evaluations, cfg)
+    shortlist, also_qualified, practice = select_daily_list(evaluations, cfg)
     new_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], e["alloc_usd"]) for e in shortlist]
     other_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], 0.0) for e in also_qualified]
+    practice_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], 0.0) for e in practice]
     for e in shortlist:
         updates.append((e["row"], "Status", "ALERTED_BUY"))
         updates.append((e["row"], "Last_Alert_Date", today_str))
-    for e in also_qualified:
+    for e in also_qualified + practice:
         if e["status"] == "ALERTED_BUY":
             updates.append((e["row"], "Status", "WATCH"))
 
@@ -198,8 +210,17 @@ def main():
             "Reason": f"{e['rec']['entry_status']} | {e['rec']['gate_reason']}",
             "Setup_Type": e["rec"].get("setup_type", ""),
         }
-        for e in shortlist + also_qualified
+        for e in shortlist + also_qualified + practice
     ]
+
+    try:
+        for ticker, entered, held in trade_log.overdue_trend_trades(
+            sheet.spreadsheet, datetime.utcnow().date(), TREND_MAX_HOLD_DAYS
+        ):
+            exit_alerts.append(f"{ticker}: TIME LIMIT, Trend trade from {entered} held about {held} trading days")
+    except Exception as exc:  # must not stop the email
+        print(f"Could not check the Trend time limit: {type(exc).__name__}")
+        watchlist_summary.append("The time limit on open Trend trades could not be checked today.")
 
     # Batch-write updates back to Watchlist
     for row_num, col_name, value in updates:
@@ -230,12 +251,14 @@ def main():
     html_body = f"""
     <h2>Daily Options &amp; Entry Tracker ({today_str})</h2>
     <p><b>VIX:</b> {vix:.1f}</p>
-    <h3>🚨 Exit Alerts (Stop Loss / Target Hit)</h3>
+    <h3>🚨 Exit Alerts (Stop Loss / Target Hit / Time Limit)</h3>
     <ul>{fmt_list(exit_alerts, "No exit triggers hit today.")}</ul>
     <h3>🟢 Today's BUY List (best {cfg.max_positions_per_week}, up to ${cfg.weekly_budget:.0f})</h3>
     <ul>{fmt_list(new_buys, "No BUY signals today.")}</ul>
     <h3>🟢 Also Qualified</h3>
     <ul>{fmt_list(other_buys, "None.")}</ul>
+    <h3>🔵 Practice Trades ($0, no money in)</h3>
+    <ul>{fmt_list(practice_buys, "None.")}</ul>
     <h3>🟡 Almost Ready</h3>
     <ul>{fmt_list(almost_ready, "None.")}</ul>
     <h3>🟡 Watchlist &amp; Active Positions</h3>
@@ -248,6 +271,7 @@ def main():
         f"EXIT ALERTS:\n" + ("\n".join(exit_alerts) or "None") + "\n\n"
         f"TODAY'S BUY LIST:\n" + ("\n".join(new_buys) or "None") + "\n\n"
         f"ALSO QUALIFIED:\n" + ("\n".join(other_buys) or "None") + "\n\n"
+        f"PRACTICE TRADES ($0, NO MONEY IN):\n" + ("\n".join(practice_buys) or "None") + "\n\n"
         f"ALMOST READY:\n" + ("\n".join(almost_ready) or "None") + "\n\n"
         f"WATCHLIST:\n" + ("\n".join(watchlist_summary) or "None") + "\n\n"
         f"Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position."

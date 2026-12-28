@@ -59,12 +59,6 @@ def load_final_decision(ticker, cfg, sentiment_data):
             cfg.bounce_target_mult, cfg.bounce_size_mult, cfg.proxy_mode,
             float(score) if score is not None else None,
         )
-        # Temporary: Trend BUYs are $0 practice trades. Delete once analysis_engine returns $0 itself.
-        if evaluation and evaluation["rec"]["setup_type"] == "TREND":
-            evaluation["rec"].update(
-                recommendation="🔵 TREND BUY (PRACTICE)", rec_color="orange",
-                alloc_usd=0.0, est_shares=0, position_size="Practice trade ($0)", position_emoji="🔵",
-            )
         return evaluation
     except Exception as exc:
         st.warning(f"Could not load the final decision for {ticker}: {str(exc)[:100]}")

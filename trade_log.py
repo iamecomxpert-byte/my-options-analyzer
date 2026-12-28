@@ -247,3 +247,30 @@ def invested_since(spreadsheet, first_day):
         if traded and invested is not None and entered and entered >= first_day:
             total += invested
     return total
+
+
+def overdue_trend_trades(spreadsheet, today, max_days):
+    """Open Trend trades held for max_days weekdays or more, as (ticker, entry date, days)."""
+    try:
+        ws = spreadsheet.worksheet(SIGNALS_TAB)
+    except gspread.WorksheetNotFound:
+        return []
+    rows = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    headers = [str(h).strip() for h in rows[0]] if rows else []
+    needed = ("Ticker", "Setup_Type", "Traded", "Entry_Date", "Exit_Date", "Exit_Price")
+    if any(name not in headers for name in needed):
+        return []
+    overdue = []
+    for row in rows[1:]:
+        cell = {name: _get_cell(row, headers.index(name)) for name in needed}
+        entered = to_date(cell["Entry_Date"])
+        is_open = cell["Exit_Date"] == "" and cell["Exit_Price"] == ""
+        if (
+            str(cell["Traded"]).strip().upper() != "YES" or cell["Setup_Type"] != "TREND"
+            or not is_open or entered is None or entered > today
+        ):
+            continue
+        held = sum(1 for n in range((today - entered).days) if (entered + timedelta(days=n)).weekday() < 5)
+        if held >= max_days:
+            overdue.append((cell["Ticker"], entered, held))
+    return overdue

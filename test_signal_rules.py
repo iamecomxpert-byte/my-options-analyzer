@@ -32,8 +32,31 @@ class DecisionRules(unittest.TestCase):
         self.assertEqual((rec["signal_bucket"], rec["setup_type"], rec["alloc_usd"]), (bucket, setup, alloc))
 
     def test_trend_buy(self):
-        self.check(decide(), "BUY", "TREND", 500.0)
-        self.check(decide(beta=1.8), "BUY", "TREND", 250.0)
+        rec = decide()
+        self.check(rec, "BUY", "TREND", 0.0)
+        self.assertTrue(rec["is_practice"])
+
+    def test_sizes_when_practice_is_switched_off(self):
+        with mock.patch.object(ae, "PRACTICE_SETUPS", ()):
+            self.check(decide(), "BUY", "TREND", 500.0)
+            self.check(decide(beta=1.8), "BUY", "TREND", 250.0)
+            self.check(decide(**OVERSOLD), "BUY", "DIP", 250.0)
+            below = decide(**OVERSOLD, above_sma_200=False, gate_status="BELOW_200SMA")
+            self.check(below, "BUY", "DIP", 125.0)
+            self.assertFalse(below["is_practice"])
+
+    def test_trend_stop_and_target(self):
+        rec = decide()  # price 100, one ATR is $2
+        self.assertEqual((rec["stop_loss"], rec["target_price"], rec["max_hold_days"]), (96.0, 112.0, 60))
+        waiting = decide(ema20=95.0)  # zone 95 to 97, so measured from 97
+        self.assertEqual((waiting["stop_loss"], waiting["target_price"]), (93.0, 109.0))
+
+    def test_price_equal_to_the_zone_edge_in_cents_is_buy_now(self):
+        self.assertEqual(decide(price=102.004, ema20=99.963)["entry_status"], "BUY NOW")
+
+    def test_dip_stop_and_target_are_unchanged(self):
+        rec = decide(**OVERSOLD)
+        self.assertEqual((rec["stop_loss"], rec["target_price"], rec["max_hold_days"]), (92.0, 106.2, None))
 
     def test_trend_entry_zone(self):
         rec = decide()
@@ -43,12 +66,10 @@ class DecisionRules(unittest.TestCase):
 
     def test_dip_buy_ignores_bearish_average(self):
         rec = decide(**OVERSOLD)
-        self.check(rec, "BUY", "DIP", 250.0)
+        self.check(rec, "BUY", "DIP", 0.0)
+        self.assertEqual((rec["is_practice"], rec["recommendation"]), (True, "🔵 DIP BUY (PRACTICE)"))
         self.assertEqual(rec["entry_status"], "BUY NOW")
         self.assertEqual((rec["entry_zone_low"], rec["entry_zone_high"]), (97.0, 102.0))
-
-    def test_dip_below_200_day_is_quarter_size(self):
-        self.check(decide(**OVERSOLD, above_sma_200=False, gate_status="BELOW_200SMA"), "BUY", "DIP", 125.0)
 
     def test_dip_limits(self):
         base = dict(ema_status="Bearish Separation", iv_hv_spread=-12.0, pcr=0.5)
@@ -76,7 +97,7 @@ class DecisionRules(unittest.TestCase):
 
     def test_news_veto(self):
         self.check(decide(sentiment_score=-0.5), "WATCH", "", 0.0)
-        self.check(decide(sentiment_score=-0.49), "BUY", "TREND", 500.0)
+        self.check(decide(sentiment_score=-0.49), "BUY", "TREND", 0.0)
 
     def test_past_earnings_do_not_lower_the_score(self):
         self.assertEqual(decide(upcoming_earnings={"days_until": -5})["net_score"], decide()["net_score"])
@@ -105,13 +126,19 @@ class DailyList(unittest.TestCase):
 
     def test_top_two_by_score_within_budget(self):
         items = [self.item("A", 2), self.item("B", 5), self.item("C", 4), self.item("D", 9, 0.0, "ALMOST")]
-        chosen, others = ae.select_daily_list(items, CFG)
+        chosen, others, _ = ae.select_daily_list(items, CFG)
         self.assertEqual([(i["ticker"], i["alloc_usd"]) for i in chosen], [("B", 500.0), ("C", 500.0)])
         self.assertEqual([(i["ticker"], i["alloc_usd"]) for i in others], [("A", 0.0)])
 
+    def test_practice_trades_do_not_use_the_budget(self):
+        practice = self.item("P", 9, 0.0)
+        practice["rec"]["is_practice"] = True
+        chosen, others, tracked = ae.select_daily_list([practice, self.item("A", 2)], CFG)
+        self.assertEqual([[i["ticker"] for i in group] for group in (chosen, others, tracked)], [["A"], [], ["P"]])
+
     def test_total_never_exceeds_budget(self):
         cfg = ae.AnalyzerConfig(weekly_budget=600.0, max_positions_per_week=3)
-        chosen, _ = ae.select_daily_list([self.item(t, 3, 250.0) for t in "ABC"], cfg)
+        chosen, _, _ = ae.select_daily_list([self.item(t, 3, 250.0) for t in "ABC"], cfg)
         self.assertEqual([i["alloc_usd"] for i in chosen], [250.0, 250.0, 100.0])
 
 
@@ -141,6 +168,7 @@ def fake_evaluate(ticker, *_):
     return {"payload": {"price": 100.0, "gate_status": "PASS"}, "rec": decide(**choices[ticker])}
 
 
+@mock.patch.object(ae, "PRACTICE_SETUPS", ("TREND",))  # one real-money BUY, three practice
 class Emails(unittest.TestCase):
     names = ["T1", "T2", "T3", "ALM", "DIP", "AVO", "BAD"]
 
@@ -157,18 +185,21 @@ class Emails(unittest.TestCase):
              mock.patch.object(daily_tracker, "fetch_market_context", lambda: (None, 16.0)), \
              mock.patch.object(daily_tracker.yf, "Ticker", lambda t: mock.Mock(history=lambda period: PRICES)), \
              mock.patch.object(daily_tracker.trade_log, "record_signals", lambda _, rows, source: recorded.extend(rows)), \
+             mock.patch.object(
+                 daily_tracker.trade_log, "overdue_trend_trades", lambda *_: [("SLOW", date(2026, 9, 1), 84)]), \
              mock.patch.object(daily_tracker, "send_summary_email", lambda *a: sent.append(a)):
             daily_tracker.main()
         subject, _, text = sent[0]
         self.assertEqual(
             [(r["Ticker"], r["Alloc_USD"], r["Setup_Type"]) for r in recorded],
-            [("T3", 500.0, "TREND"), ("DIP", 250.0, "DIP"), ("T2", 0.0, "TREND"), ("T1", 0.0, "TREND")],
+            [("DIP", 250.0, "DIP"), ("T3", 0.0, "TREND"), ("T2", 0.0, "TREND"), ("T1", 0.0, "TREND")],
         )
-        self.assertIn("2 BUY / 1 EXIT", subject)
+        self.assertIn("1 BUY / 2 EXIT", subject)
         self.assertIn("OWN: STOP HIT", text)  # still sent although BAD failed
         buys = text.split("TODAY'S BUY LIST:")[1].split("ALSO QUALIFIED:")
-        self.assertEqual([line.split(":")[0] for line in buys[0].strip().splitlines()], ["T3", "DIP"])
-        self.assertEqual(buys[1].count("outside today's shortlist"), 2)
+        self.assertEqual([line.split(":")[0] for line in buys[0].strip().splitlines()], ["DIP"])
+        self.assertEqual(buys[1].count("$0 practice"), 3)
+        self.assertIn("SLOW: TIME LIMIT", text)
         self.assertIn("ALM — 🟡 ALMOST READY", text.split("ALMOST READY:")[1])
         self.assertIn("BAD [WATCH] — No signal data", text)
         self.assertIn((3, 3, "WATCH"), sheet.updates)  # T1 fell off the shortlist
@@ -176,11 +207,39 @@ class Emails(unittest.TestCase):
     def test_saturday_signals(self):
         with mock.patch.object(saturday_signals, "evaluate_ticker", fake_evaluate):
             rows = saturday_signals.build_rows(self.names, CFG, None, 16.0, "2026-12-28")
-        self.assertEqual([r["Ticker"] for r in rows[:2]], ["T3", "DIP"])
-        self.assertEqual(sum(r["Alloc_USD"] for r in rows), 750.0)
+        self.assertEqual([r["Ticker"] for r in rows[:2]], ["DIP", "T3"])
+        self.assertEqual(sum(r["Alloc_USD"] for r in rows), 250.0)
         self.assertEqual([r["bucket"] for r in rows].count("BUY"), 4)
-        self.assertEqual([r["Setup_Type"] for r in rows[:2]], ["TREND", "DIP"])
+        self.assertEqual([r["Setup_Type"] for r in rows[:2]], ["DIP", "TREND"])
         self.assertEqual({r["Ticker"]: r["Signal"] for r in rows}["BAD"], "NO_DATA")
+
+
+class PracticeMode(unittest.TestCase):
+    def test_no_buy_suggests_money(self):
+        with mock.patch.object(saturday_signals, "evaluate_ticker", fake_evaluate):
+            rows = saturday_signals.build_rows(Emails.names, CFG, None, 16.0, "2026-12-28")
+        buys = [r for r in rows if r["bucket"] == "BUY"]
+        self.assertEqual([r["Ticker"] for r in buys], ["T3", "DIP", "T2", "T1"])
+        self.assertEqual({(r["Alloc_USD"], r["practice"]) for r in buys}, {(0.0, True)})
+        self.assertFalse(any("None" in r["Reason"] for r in buys))
+
+
+class TrendTimeLimit(unittest.TestCase):
+    def test_only_open_trend_trades_past_the_limit(self):
+        header = ["Ticker", "Setup_Type", "Traded", "Entry_Date", "Exit_Date", "Exit_Price"]
+        rows = [
+            header,
+            ["OLD", "TREND", "Yes", "2026-10-05", "", ""],      # 60 weekdays before 28 December
+            ["NEW", "TREND", "Yes", "2026-10-06", "", ""],
+            ["DIP", "DIP", "Yes", "2026-06-01", "", ""],
+            ["DONE", "TREND", "Yes", "2026-06-01", "2026-07-01", 10],
+            ["SKIP", "TREND", "No", "2026-06-01", "", ""],
+        ]
+        ws = mock.Mock(get_all_values=lambda **_: rows)
+        found = daily_tracker.trade_log.overdue_trend_trades(
+            mock.Mock(worksheet=lambda _: ws), date(2026, 12, 28), 60
+        )
+        self.assertEqual(found, [("OLD", date(2026, 10, 5), 60)])
 
 
 class FullPipeline(unittest.TestCase):
