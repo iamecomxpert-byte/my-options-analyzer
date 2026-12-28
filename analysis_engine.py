@@ -4,6 +4,7 @@ from datetime import date, datetime, time as dt_time, timedelta
 from zoneinfo import ZoneInfo
 import json
 import os
+import time
 import requests
 import numpy as np
 import pandas as pd
@@ -19,6 +20,8 @@ PRACTICE_SETUPS = ()            # setups listed here ("TREND", "DIP") are shown 
 EXIT_ATR = 3.0                  # stop and target: this many typical days' moves (ATR) from entry
 MAX_HOLD_DAYS = 40              # close a trade still open after this many trading days
 EARNINGS_BLOCK_DAYS = 7         # no new BUY when earnings are this close (not tested on past prices)
+BLOCK_UNKNOWN_EARNINGS = True   # no BUY when the earnings date can't be found; False = BUY with a warning
+RETRY_SECONDS = 2               # wait before asking Yahoo a second time
 BUY_WIN_RATE = 56               # % of past trades that won under this rule, large companies 2016-2026
 
 
@@ -38,7 +41,15 @@ def resolve_run_mode(sentiment_data: dict | None = None, has_live_feeds: bool = 
 
 
 def fetch_upcoming_earnings_date(ticker: str) -> dict | None:
-    """Return normalized dict with earnings date and days_until (shared calendar -> earnings_dates fallback)."""
+    """Return the earnings date and days_until, trying twice, or None when it can't be found."""
+    found = _read_earnings_date(ticker)
+    if found is None:
+        time.sleep(RETRY_SECONDS)
+        found = _read_earnings_date(ticker)
+    return found
+
+
+def _read_earnings_date(ticker: str) -> dict | None:
     t = yf.Ticker(ticker)
     earnings_date = None
 
@@ -125,12 +136,24 @@ def fetch_market_context() -> tuple[pd.Series, float]:
 
 
 def fetch_options_metrics(ticker: str, spot_price: float, hv20_pct: float = 0.0, expiry: str | None = None) -> dict:
-    """Single source for PCR, ATM IV, and IV/HV spread across UI and headless jobs."""
+    """Single source for PCR, ATM IV, and IV/HV spread across UI and headless jobs.
+
+    Tries twice. When both fail it returns neutral stand-in values with options_loaded False.
+    """
+    metrics = _read_options_metrics(ticker, spot_price, hv20_pct, expiry)
+    if not metrics["options_loaded"]:
+        time.sleep(RETRY_SECONDS)
+        metrics = _read_options_metrics(ticker, spot_price, hv20_pct, expiry)
+    return metrics
+
+
+def _read_options_metrics(ticker: str, spot_price: float, hv20_pct: float, expiry: str | None) -> dict:
+    stand_in = {"pcr": 0.85, "iv_hv_spread": 0.0, "atm_iv": None, "skew_pct": 0.0, "options_loaded": False}
     t = yf.Ticker(ticker)
     try:
         exps = t.options
         if not exps:
-            return {"pcr": 0.85, "iv_hv_spread": 0.0, "atm_iv": None, "skew_pct": 0.0}
+            return stand_in
         target_expiry = expiry if (expiry and expiry in exps) else pick_decision_expiry(exps)
         chain = t.option_chain(target_expiry)
         calls, puts = chain.calls, chain.puts
@@ -158,9 +181,9 @@ def fetch_options_metrics(ticker: str, spot_price: float, hv20_pct: float = 0.0,
         )
         skew_pct = round((put_iv - atm_iv) * 100.0, 1) if (put_iv is not None and atm_iv is not None) else 0.0
         iv_hv_spread = round((atm_iv * 100.0) - hv20_pct, 2) if atm_iv is not None else 0.0
-        return {"pcr": pcr, "iv_hv_spread": iv_hv_spread, "atm_iv": atm_iv, "skew_pct": skew_pct}
+        return {"pcr": pcr, "iv_hv_spread": iv_hv_spread, "atm_iv": atm_iv, "skew_pct": skew_pct, "options_loaded": True}
     except Exception:
-        return {"pcr": 0.85, "iv_hv_spread": 0.0, "atm_iv": None, "skew_pct": 0.0}
+        return stand_in
 
 
 def fetch_headless_sentiment(ticker: str) -> tuple[dict | None, bool]:
@@ -419,6 +442,7 @@ def build_ticker_payload(
         "iv_hv_spread": iv_hv_spread,
         "skew_pct": skew_pct,
         "pcr": opt["pcr"],
+        "options_loaded": opt.get("options_loaded", True),
         "market_verdict": weighted_verdict,
         "market_confidence": weighted_confidence,
         "sentiment_score": sentiment_score,
@@ -619,6 +643,9 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     if earnings_days_until is not None and 0 <= earnings_days_until <= EARNINGS_BLOCK_DAYS:
         when = {0: "today", 1: "tomorrow"}.get(earnings_days_until, f"{earnings_days_until} days away")
         missing.append(f"earnings are {when}")
+    earnings_unknown = earnings_days_until is None
+    if earnings_unknown and BLOCK_UNKNOWN_EARNINGS:
+        missing.append("the earnings date could not be found")
 
     signal_type = "TREND"
     setup_type = ""
@@ -634,6 +661,8 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         else:
             setup_type, recommendation = "TREND", "🟢 TREND BUY"
             gate_reason = "Uptrend, with the price close to its 20-day average"
+        if earnings_unknown:
+            gate_reason += ". No earnings date was found, so check it before buying"
     else:
         gate_reason = "Not a BUY: " + "; ".join(missing)
         confidence = 50
@@ -714,6 +743,7 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         "setup_type": setup_type,        # TREND, DIP or "" when it is not a BUY
         "is_practice": is_practice,      # True = track it, but put no money in
         "max_hold_days": MAX_HOLD_DAYS if setup_type else None,  # trading days
+        "options_loaded": data.get("options_loaded", True),  # False = the score is incomplete
         "missing": missing,              # BUY conditions that fail today, empty for a BUY
         "entry_status": entry_status,    # BUY NOW or ""
         "gate_reason": gate_reason or summary,

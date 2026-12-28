@@ -41,6 +41,10 @@ def parse_float(val):
         return None
 
 
+def score_note(rec: dict) -> str:
+    return "" if rec["options_loaded"] else " | Option data was missing, so its place in the list may be off"
+
+
 def describe_buy(ticker: str, rec: dict, live_price: float | None, alloc_usd: float) -> str:
     spot = f"${live_price:.2f}" if live_price is not None else "N/A"
     zone = f"{rec['entry_zone_low']}-{rec['entry_zone_high']}"
@@ -53,7 +57,7 @@ def describe_buy(ticker: str, rec: dict, live_price: float | None, alloc_usd: fl
     return (
         f"{ticker}: {rec['recommendation']} | {action} | {size} | Spot: {spot} | "
         f"Entry: {zone} | Stop: {rec['stop_loss']} | Target: {rec['target_price']}{hold} | "
-        f"{rec['gate_reason']}"
+        f"{rec['gate_reason']}{score_note(rec)}"
     )
 
 

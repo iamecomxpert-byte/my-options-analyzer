@@ -98,7 +98,10 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
             "Stop_Loss": rec["stop_loss"],
             "Target_Price": rec["target_price"],
             "Gate_Status": payload["gate_status"],
-            "Reason": rec["gate_reason"],
+            "Reason": rec["gate_reason"] + (
+                " | Option data was missing, so its place in the list may be off"
+                if rec["setup_type"] and not rec["options_loaded"] else ""
+            ),
             "Setup_Type": rec.get("setup_type", ""),
             "bucket": rec["signal_bucket"],
             "score": rec["net_score"],

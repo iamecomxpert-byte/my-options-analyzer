@@ -17,7 +17,7 @@ def decide(**changes):
     data = dict(
         price=100.0, rsi=52.0, ema_status="Bullish Cross", ema20=99.0, atr_pct=2.0,
         bollinger_pos=60.0, iv_hv_spread=-6.0, beta=1.0, pcr=0.9, vix=16.0,
-        market_verdict="WAIT", market_confidence=60, economic_events=[], upcoming_earnings=None,
+        market_verdict="WAIT", market_confidence=60, economic_events=[], upcoming_earnings={"days_until": 40},
         above_sma_200=True, market_up=True, sma_200=90.0, gate_status="PASS", sentiment_score=None,
     )
     data.update(changes)
@@ -62,6 +62,7 @@ class DecisionRules(unittest.TestCase):
             (dict(ema_status="Bearish Separation"), "not in an uptrend"),
             (dict(upcoming_earnings={"days_until": 7}), "earnings are 7 days away"),
             (dict(upcoming_earnings={"days_until": 0}), "earnings are today"),
+            (dict(upcoming_earnings=None), "earnings date could not be found"),
         ):
             rec = decide(**change)
             self.check(rec, "ALMOST", "", 0.0)
@@ -69,6 +70,12 @@ class DecisionRules(unittest.TestCase):
             self.assertIn(words, rec["missing"][0])
         for days in (8, -1):
             self.check(decide(upcoming_earnings={"days_until": days}), "BUY", "TREND", 250.0)
+
+    def test_unknown_earnings_warning_when_not_blocked(self):
+        with mock.patch.object(ae, "BLOCK_UNKNOWN_EARNINGS", False):
+            rec = decide(upcoming_earnings=None)
+        self.check(rec, "BUY", "TREND", 250.0)
+        self.assertIn("check it before buying", rec["gate_reason"])
 
     def test_dips_need_the_long_term_uptrend_too(self):
         self.check(decide(**OVERSOLD, above_sma_200=False), "ALMOST", "", 0.0)
@@ -119,6 +126,25 @@ class InputRules(unittest.TestCase):
     def test_expiry_nearest_90_days(self):
         expiries = ["2027-01-02", "2027-03-19", "2027-06-18"]
         self.assertEqual(ae.pick_decision_expiry(expiries, date(2026, 12, 28)), "2027-03-19")
+
+
+class Retries(unittest.TestCase):
+    def test_yahoo_is_asked_twice(self):
+        good = {"days_until": 40}
+        for name, call, answers in (
+            ("_read_earnings_date", lambda: ae.fetch_upcoming_earnings_date("X"), [None, good]),
+            ("_read_options_metrics", lambda: ae.fetch_options_metrics("X", 1.0),
+             [{"options_loaded": False}, {"options_loaded": True}]),
+        ):
+            with mock.patch.object(ae, name, side_effect=answers), mock.patch.object(ae.time, "sleep"):
+                self.assertEqual(call(), answers[1])
+
+    def test_failed_options_are_flagged(self):
+        broken = mock.Mock(option_chain=mock.Mock(side_effect=RuntimeError), options=["2027-03-19"])
+        with mock.patch.object(ae.yf, "Ticker", lambda _: broken), mock.patch.object(ae.time, "sleep"):
+            self.assertFalse(ae.fetch_options_metrics("X", 100.0)["options_loaded"])
+        self.assertIn("Option data was missing", daily_tracker.describe_buy("X", decide(options_loaded=False), 100.0, 250.0))
+        self.assertNotIn("Option data", daily_tracker.describe_buy("X", decide(), 100.0, 250.0))
 
 
 class DailyList(unittest.TestCase):
