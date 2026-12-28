@@ -142,8 +142,7 @@ def fetch_headless_sentiment(ticker: str) -> tuple[dict | None, bool]:
         if not articles:
             return None, False
 
-        headlines = "
-".join(
+        headlines = "\n".join(
             f"- {a.get('headline', '')}: {str(a.get('summary', ''))[:160]}"
             for a in articles[:6]
         )
