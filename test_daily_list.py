@@ -73,8 +73,8 @@ class Rows(unittest.TestCase):
     def test_caution_matches_the_kind_of_buy(self):
         money = dl.build_rows([stock("A", "BUY", 2)], CFG)
         practice = dl.build_rows([stock("A", "BUY", 2, practice=True)], CFG)
-        self.assertIn("56%", dl.caution(money))
-        self.assertNotIn("56%", dl.caution(practice))
+        self.assertIn("59%", dl.caution(money))
+        self.assertNotIn("59%", dl.caution(practice))
         self.assertIn("tracking only", dl.caution(practice))
 
     def test_trades_already_made_this_week_count(self):
