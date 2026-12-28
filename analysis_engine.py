@@ -540,3 +540,72 @@ def analyze_ticker(ticker: str, cfg: AnalyzerConfig, rec_fn, spy_returns: pd.Ser
         return None
     rec = rec_fn(payload, cfg)
     return payload, rec
+def combine_two_keys(
+    sat_bucket: str,
+    sat_rec: str,
+    sat_alloc: float,
+    gate_status: str,
+    ui_rec: str,
+    ui_bucket: str,
+    ema_status: str = "",
+    sentiment_score: float | None = None,
+    ui_alloc: float | None = None,
+    allow_conflict_half_size: bool = False,
+) -> dict:
+    sat_b = (sat_bucket or "WATCH").upper()
+    ui_b = (ui_bucket or "WATCH").upper()
+    gate = (gate_status or "PASS").upper()
+    ema_bearish = "BEAR" in (ema_status or "").upper()
+    sent_veto = sentiment_score is not None and sentiment_score <= -0.5
+
+    # Key 1 (Saturday gatekeeper) always blocks counter-trend or non-BUY rows
+    if gate == "BELOW_200SMA" or sat_b == "WATCH":
+        return {
+            "final_rec": sat_rec or "🟡 WATCH (BELOW 200SMA)",
+            "final_bucket": "WATCH",
+            "final_alloc": 0.0,
+            "reason": f"Saturday gate ({gate})",
+        }
+    if sat_b == "SELL" or "AVOID" in (sat_rec or "").upper():
+        return {
+            "final_rec": "🔴 AVOID",
+            "final_bucket": "SELL",
+            "final_alloc": 0.0,
+            "reason": "Saturday AVOID",
+        }
+
+    # Key 2 (Live dashboard veto / conflict check)
+    if ui_b == "SELL" or "AVOID" in (ui_rec or "").upper():
+        return {
+            "final_rec": "🔴 AVOID (LIVE VETO)",
+            "final_bucket": "SELL",
+            "final_alloc": 0.0,
+            "reason": "Dashboard AVOID veto",
+        }
+
+    has_conflict = (ui_b != "BUY") or ema_bearish or sent_veto
+    if has_conflict:
+        alloc = round(sat_alloc * 0.5, 2) if allow_conflict_half_size else 0.0
+        reasons = []
+        if ui_b != "BUY":
+            reasons.append(f"UI={ui_b}")
+        if ema_bearish:
+            reasons.append("8/20 EMA bearish")
+        if sent_veto:
+            reasons.append(f"sentiment={sentiment_score:.2f}")
+        return {
+            "final_rec": "🟡 WAIT (CONFLICT)",
+            "final_bucket": "WATCH",
+            "final_alloc": alloc,
+            "reason": ", ".join(reasons),
+        }
+
+    # Both keys agree
+    caps = [a for a in (sat_alloc, ui_alloc) if a is not None and a >= 0]
+    final_alloc = round(min(caps), 2) if caps else 0.0
+    return {
+        "final_rec": "🟢 BUY",
+        "final_bucket": "BUY",
+        "final_alloc": final_alloc,
+        "reason": "Aligned (Saturday + Live)",
+    }
