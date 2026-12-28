@@ -2184,8 +2184,9 @@ with t_dashboard:
                     icon = "🔴" if impact == 'High' else ("🟡" if impact == 'Medium' else "🟢")
                     bg_color = "rgba(220, 53, 69, 0.1)" if impact == 'High' else ("rgba(255, 193, 7, 0.1)" if impact == 'Medium' else "rgba(40, 167, 69, 0.1)")
                     days_text = "TODAY" if days_until == 0 else f"{days_until} days"
+                    border_hex = '#dc3545' if impact == 'High' else ('#ffc107' if impact == 'Medium' else '#28a745')
                     st.markdown(
-                        f'<div style="border-left: 4px solid {\'#dc3545\' if impact == \'High\' else (\'#ffc107\' if impact == \'Medium\' else \'#28a745\')}; '
+                        f'<div style="border-left: 4px solid {border_hex}; '
                         f'padding: 8px 12px; margin: 4px 0; background-color: {bg_color}; border-radius: 4px;">'
                         f'<span style="font-weight:600;">{icon} {event_name}</span>'
                         f'<span style="margin-left: 15px; font-size:0.85rem; opacity:0.8;">📅 {days_text}</span>'
