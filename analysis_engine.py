@@ -1,12 +1,22 @@
 # analysis_engine.py — Single source of truth for UI, Daily Tracker, and Saturday Signals
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
+from zoneinfo import ZoneInfo
 import json
 import os
 import requests
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+NEW_YORK = ZoneInfo("America/New_York")
+MARKET_CLOSE = dt_time(16, 0)
+DECISION_EXPIRY_DAYS = 90       # every decision uses the option expiry nearest to this
+NEAR_HIGH_PCT = -3.0            # "near the 52-week high" = within 3%
+MIN_VOLUME_RATIO = 1.15         # volume needed to confirm a move near the high
+NEWS_VETO_SCORE = -0.5          # news sentiment at or below this blocks a BUY
+DIP_SIZE_MULT = 0.50            # Dip BUY = half size
+BELOW_200SMA_MULT = 0.50        # ...halved again below the 200-day average
 
 
 @dataclass
@@ -74,6 +84,50 @@ def fetch_upcoming_earnings_date(ticker: str) -> dict | None:
     return None
 
 
+def pick_decision_expiry(expiries, today: date | None = None) -> str | None:
+    """Return the expiry closest to 90 days away, so every report reads the same options."""
+    if not expiries:
+        return None
+    today = today or datetime.now().date()
+    return min(expiries, key=lambda e: abs((pd.to_datetime(e).date() - today).days - DECISION_EXPIRY_DAYS))
+
+
+def completed_volume_ratio(hist: pd.DataFrame, now: datetime | None = None) -> float | None:
+    """Last completed day's volume divided by the average of the last 20 completed days.
+
+    While the New York market is still open, today's bar only holds part of a day's
+    trading, so it is left out.
+    """
+    if hist is None or hist.empty or "Volume" not in hist:
+        return None
+    now_ny = (now or datetime.now(NEW_YORK)).astimezone(NEW_YORK)
+    volume = hist["Volume"]
+    if hist.index[-1].date() >= now_ny.date() and now_ny.time() < MARKET_CLOSE:
+        volume = volume.iloc[:-1]
+    volume = volume.dropna()
+    if volume.empty:
+        return None
+    avg_20 = float(volume.tail(20).mean())
+    return round(float(volume.iloc[-1]) / avg_20, 2) if avg_20 > 0 else None
+
+
+def fetch_market_context() -> tuple[pd.Series, float]:
+    """SPY daily returns and the latest VIX, shared by the dashboard and both emails."""
+    spy_hist = yf.Ticker("SPY").history(period="1y")
+    spy_returns = (
+        spy_hist["Close"].pct_change().dropna()
+        if (spy_hist is not None and not spy_hist.empty and "Close" in spy_hist)
+        else pd.Series(dtype=float)
+    )
+    vix_hist = yf.Ticker("^VIX").history(period="5d")
+    vix_close = (
+        vix_hist["Close"].dropna()
+        if (vix_hist is not None and not vix_hist.empty and "Close" in vix_hist)
+        else pd.Series(dtype=float)
+    )
+    return spy_returns, (float(vix_close.iloc[-1]) if not vix_close.empty else 18.0)
+
+
 def fetch_options_metrics(ticker: str, spot_price: float, hv20_pct: float = 0.0, expiry: str | None = None) -> dict:
     """Single source for PCR, ATM IV, and IV/HV spread across UI and headless jobs."""
     t = yf.Ticker(ticker)
@@ -81,7 +135,7 @@ def fetch_options_metrics(ticker: str, spot_price: float, hv20_pct: float = 0.0,
         exps = t.options
         if not exps:
             return {"pcr": 0.85, "iv_hv_spread": 0.0, "atm_iv": None, "skew_pct": 0.0}
-        target_expiry = expiry if (expiry and expiry in exps) else exps[0]
+        target_expiry = expiry if (expiry and expiry in exps) else pick_decision_expiry(exps)
         chain = t.option_chain(target_expiry)
         calls, puts = chain.calls, chain.puts
 
@@ -259,7 +313,8 @@ def build_ticker_payload(
     if hist is None or hist.empty or len(hist) < 30:
         return None
 
-    close = hist["Close"].dropna()
+    hist = hist.dropna(subset=["Close"])
+    close = hist["Close"]
     if len(close) < 30:
         return None
     price = float(close.iloc[-1])
@@ -309,12 +364,11 @@ def build_ticker_payload(
     dist_sma_200_pct = round(((price - sma_200) / sma_200) * 100.0, 2) if sma_200 else None
     high_52w = float(hist["High"].tail(252).max()) if "High" in hist else price
     dist_high_52w_pct = round(((price - high_52w) / high_52w) * 100.0, 2) if high_52w else None
-    vol_20_avg = float(hist["Volume"].tail(20).mean()) if "Volume" in hist else 0.0
-    vol_ratio_20d = round(float(hist["Volume"].iloc[-1]) / vol_20_avg, 2) if vol_20_avg > 0 else None
+    vol_ratio_20d = completed_volume_ratio(hist)
     extended_no_vol_confirm = bool(
         above_sma_200
-        and dist_high_52w_pct is not None and dist_high_52w_pct >= -3.0
-        and (vol_ratio_20d is None or vol_ratio_20d < 1.15)
+        and dist_high_52w_pct is not None and dist_high_52w_pct >= NEAR_HIGH_PCT
+        and (vol_ratio_20d is None or vol_ratio_20d < MIN_VOLUME_RATIO)
     )
     if above_sma_200 is False:
         gate_status = "BELOW_200SMA"
@@ -339,11 +393,13 @@ def build_ticker_payload(
         if (has_live_feeds and isinstance(sentiment_data, dict) and sentiment_data.get("sentiment_score") is not None)
         else None
     )
+    # News is a veto only (see get_trading_recommendation). It is left out of the score so
+    # that the dashboard and the emails reach the same score for the same stock.
     weighted_verdict, weighted_confidence = calculate_weighted_verdict(
         vix=vix,
         rsi=rsi,
         iv_hv_spread=iv_hv_spread,
-        sentiment_score=sentiment_score if sentiment_score is not None else 0.0,
+        sentiment_score=0.0,
         skew=skew_pct,
         beta=beta,
     )
@@ -352,6 +408,7 @@ def build_ticker_payload(
         "price": round(price, 2),
         "rsi": round(rsi, 2),
         "ema_status": ema_status,
+        "ema20": round(float(ema20.iloc[-1]), 2),
         "bollinger_pos": round(bb_pos, 2),
         "atr_pct": round(atr_pct, 2),
         "beta": round(beta, 2),
@@ -530,24 +587,19 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     elif high_impact_events_coming >= 1:
         event_penalty = 0.8
         factor_details.append("⚠️ High-impact event coming - CAUTION")
-    if earnings_days_until is not None and earnings_days_until <= 7:
+    if earnings_days_until is not None and 0 <= earnings_days_until <= 7:
         event_penalty += 1.0
         factor_details.append(f"⚠️ EARNINGS in {earnings_days_until} days - IV PREMIUM EXPENSIVE")
 
     net_score = bullish_score - bearish_score - event_penalty
 
-    if rsi < 30:
+    is_dip = (rsi < 35 and bollinger_pos < 35) or (rsi < 38 and bollinger_pos < 25)
+    ema20 = data.get("ema20")
+    if is_dip or not ema20:
         entry_zone_low, entry_zone_high = price * 0.97, price * 1.02
-    elif rsi < 40:
-        entry_zone_low, entry_zone_high = price * 0.92, price * 0.97
-    elif ema_status in ["Bearish Separation", "bearish"]:
-        entry_zone_low, entry_zone_high = price * 0.88, price * 0.94
     else:
-        entry_zone_low, entry_zone_high = price * 0.95, price * 0.98
-
-    if high_impact_events_coming >= 1:
-        entry_zone_low *= 0.97
-        entry_zone_high *= 0.98
+        # From the 20-day average up to one typical day's move (ATR) above it.
+        entry_zone_low, entry_zone_high = ema20, ema20 + price * atr_pct / 100
 
     stop_pct = 0.18 if beta > 1.5 else (0.12 if beta > 1.2 else 0.08)
     if high_impact_events_coming >= 1:
@@ -561,21 +613,57 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     )
     signal_type = "TREND"
 
-    if strong_bullish >= 2 and net_score >= strong_buy_threshold:
-        recommendation, rec_color = "🟢 STRONG BUY", "green"
-        summary = f"Multiple strong bullish signals + {regime_desc}"
-        confidence = min(95, 75 + (strong_bullish * 8) + (net_score * 3))
-    elif net_score >= buy_threshold and strong_bullish >= 1:
-        recommendation, rec_color = "🟢 BUY", "green"
-        summary = f"Favorable conditions in {regime_desc}"
-        confidence = min(90, 60 + (strong_bullish * 8) + (net_score * 2))
+    setup_type = ""
+    gate_reason = ""
+    size_mult = 0.0
+    score_passes = net_score >= buy_threshold and strong_bullish >= 1
+    ema_bullish = ema_status in ["Bullish Cross", "bullish"]
+    sentiment_score = data.get("sentiment_score")
+
+    if score_passes:
+        if strong_bullish >= 2 and net_score >= strong_buy_threshold:
+            confidence = min(95, 75 + (strong_bullish * 8) + (net_score * 3))
+        else:
+            confidence = min(90, 60 + (strong_bullish * 8) + (net_score * 2))
+
+        missing = []
+        if not ema_bullish:
+            missing.append("8-day average is below the 20-day")
+        if above_sma_200 is None:
+            missing.append("less than 200 days of price history")
+        elif not above_sma_200:
+            missing.append(f"price is below its 200-day average (${sma_200})")
+        if gate_status == "WAIT_FOR_CONFIRMATION":
+            missing.append("near its 52-week high without strong volume")
+
+        if is_dip:
+            setup_type, recommendation, rec_color = "DIP", "🟢 DIP BUY", "green"
+            size_mult = DIP_SIZE_MULT
+            gate_reason = "Good score on an oversold stock"
+            if above_sma_200 is False:
+                size_mult *= BELOW_200SMA_MULT
+                gate_reason += f", below its 200-day average (${sma_200}), so quarter size"
+            summary = f"{gate_reason} | {regime_desc}"
+        elif not missing:
+            setup_type, recommendation, rec_color = "TREND", "🟢 TREND BUY", "green"
+            size_mult = 0.50 if beta > 1.5 or high_impact_events_coming >= 2 else 1.0
+            gate_reason = "Good score in an uptrend"
+            summary = f"{gate_reason} | {regime_desc}"
+        else:
+            recommendation, rec_color = "🟡 ALMOST READY", "orange"
+            gate_reason = "Good score, but " + " and ".join(missing)
+            summary = gate_reason
+            confidence = min(confidence, 65)
     elif cfg.enable_bounce_buy and relief_match:
         recommendation, rec_color = "🟡 BOUNCE_BUY", "orange"
-        signal_type = "BOUNCE"
+        signal_type, setup_type = "BOUNCE", "DIP"
+        size_mult = cfg.bounce_size_mult * (BELOW_200SMA_MULT if above_sma_200 is False else 1.0)
+        gate_reason = "Opt-in relief bounce"
         summary = f"Opt-in relief bounce (RSI {rsi:.1f}, BB%B {bollinger_pos:.0f}%) + {regime_desc}"
         confidence = 68
     elif net_score >= buy_threshold - 0.5:
-        recommendation, rec_color = "🟡 LEANING BUY - WAIT", "orange"
+        recommendation, rec_color = "🟡 ALMOST READY", "orange"
+        gate_reason = "Score is just short of a BUY"
         summary = "Conditions are improving, wait for confirmation"
         confidence = min(75, 50 + (net_score * 8))
     elif strong_bullish == 0 and strong_bearish == 0 and abs(net_score) < 1:
@@ -591,27 +679,27 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         summary = f"Not enough bullish confirmation in {regime_desc}"
         confidence = max(35, 45 + (net_score * 4))
 
-    # 200-SMA sizing modifier (starter 0.5x on pullback/relief BUY; WATCH on non-pullback below 200SMA)
-    sma_200_mult = 1.0
-    if above_sma_200 is False and "BUY" in recommendation:
-        is_pullback_setup = (signal_type == "BOUNCE") or (rsi < 45.0) or (bollinger_pos < 35.0)
-        if is_pullback_setup:
-            sma_200_mult = 0.5
-            recommendation = f"{recommendation} (0.5x 200SMA)"
-            summary = f"Below 200-SMA ({sma_200}) — 0.5x starter size; {summary}"
-            factor_details.append(f"🟡 200-SMA Sizing: Below ${sma_200} (0.5x starter)")
-        else:
-            sma_200_mult = 0.0
-            recommendation, rec_color = "🟡 WATCH (BELOW 200SMA)", "orange"
-            signal_type = "TREND"
-            summary = f"Below 200-SMA ({sma_200}) without pullback setup — WATCH (0x size)"
-            confidence = min(confidence, 55)
-            factor_details.append(f"⛔ 200-SMA Sizing: Below ${sma_200} (0x size)")
-    elif gate_status == "WAIT_FOR_CONFIRMATION" and recommendation in ("🟢 BUY", "🟢 STRONG BUY"):
-        recommendation, rec_color = "🟡 LEANING BUY - WAIT", "orange"
-        summary = f"Extended near highs without volume confirmation — {summary}"
-        confidence = min(confidence, 65)
-        factor_details.append("⚠️ Gate: Extended near highs without volume confirmation")
+    if setup_type and sentiment_score is not None and sentiment_score <= NEWS_VETO_SCORE:
+        setup_type, size_mult = "", 0.0
+        recommendation, rec_color = "🟡 WATCH (NEGATIVE NEWS)", "orange"
+        gate_reason = f"Blocked by very negative news (sentiment {sentiment_score:.2f})"
+        summary = gate_reason
+        confidence = min(confidence, 55)
+    if gate_reason:
+        factor_details.append(f"➡️ Decision: {gate_reason}")
+
+    if setup_type:
+        signal_bucket = "BUY"
+    elif "AVOID" in recommendation:
+        signal_bucket = "SELL"
+    elif "ALMOST READY" in recommendation:
+        signal_bucket = "ALMOST"
+    else:
+        signal_bucket = "WATCH"
+
+    entry_status = ""
+    if setup_type:
+        entry_status = "BUY NOW" if entry_zone_low <= price <= entry_zone_high else "WAIT FOR PRICE"
 
     if high_impact_events_coming >= 1 and "BUY" in recommendation:
         summary += " - Scale in gradually (50% now, 50% after events)"
@@ -640,24 +728,13 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
     target_price = price * (1 + target_pct / 100)
 
     base_alloc = cfg.weekly_budget / max(1, cfg.max_positions_per_week)
-    if "AVOID" in recommendation or sma_200_mult == 0.0:
-        alloc_usd = 0.0
-        position_size, position_emoji = "Stand Aside ($0)", "🔴"
-    elif signal_type == "BOUNCE":
-        alloc_usd = base_alloc * cfg.bounce_size_mult * sma_200_mult
-        position_size, position_emoji = f"Half Bounce (${alloc_usd:.0f})", "🟡"
-    elif beta > 1.5:
-        alloc_usd = base_alloc * 0.50 * sma_200_mult
-        position_size, position_emoji = f"Quarter/Reduced (${alloc_usd:.0f})", "🟡"
-    elif high_impact_events_coming >= 2:
-        alloc_usd = base_alloc * 0.50 * sma_200_mult
-        position_size, position_emoji = f"Reduced Event Risk (${alloc_usd:.0f})", "🔴"
+    alloc_usd = base_alloc * size_mult
+    if not setup_type:
+        position_size, position_emoji = "No position ($0)", "🔴" if signal_bucket == "SELL" else "🟡"
+    elif size_mult >= 1.0:
+        position_size, position_emoji = f"Full (${alloc_usd:.0f})", "🟢"
     else:
-        alloc_usd = base_alloc * sma_200_mult
-        position_size, position_emoji = (
-            f"Starter 0.5x (${alloc_usd:.0f})" if sma_200_mult < 1.0 else f"Full (${alloc_usd:.0f})",
-            "🟡" if sma_200_mult < 1.0 else "🟢",
-        )
+        position_size, position_emoji = f"Reduced {size_mult:g}x (${alloc_usd:.0f})", "🟡"
 
     est_shares = int(alloc_usd // price) if (price > 0 and alloc_usd > 0) else 0
 
@@ -678,10 +755,10 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         "est_shares": est_shares,
         "proxy_mode": cfg.proxy_mode,
         "run_mode": "PROXY_MODE" if cfg.proxy_mode else "LIVE_CATALYSTS",
-        "signal_bucket": (
-            "BUY" if "BUY" in recommendation
-            else ("SELL" if "AVOID" in recommendation else "WATCH")
-        ),
+        "signal_bucket": signal_bucket,  # BUY, ALMOST, WATCH or SELL
+        "setup_type": setup_type,        # TREND, DIP or "" when it is not a BUY
+        "entry_status": entry_status,    # BUY NOW, WAIT FOR PRICE or ""
+        "gate_reason": gate_reason or summary,
         "earnings_date": (
             upcoming_earnings.get("date") if isinstance(upcoming_earnings, dict)
             else (upcoming_earnings if isinstance(upcoming_earnings, str) else None)
@@ -723,188 +800,53 @@ def analyze_ticker(
     return payload, rec
 
 
-def combine_two_keys(
-    sat_bucket: str,
-    sat_rec: str,
-    sat_alloc: float,
-    gate_status: str,
-    ui_rec: str,
-    ui_bucket: str,
-    ema_status: str = "",
-    sentiment_score: float | None = None,
-    ui_alloc: float | None = None,
-    allow_conflict_half_size: bool = False,
-) -> dict:
-    sat_b = (sat_bucket or "WATCH").upper()
-    ui_b = (ui_bucket or "WATCH").upper()
-    gate = (gate_status or "PASS").upper()
-    ema_bearish = "BEAR" in (ema_status or "").upper()
-    sent_veto = sentiment_score is not None and sentiment_score <= -0.5
-
-    if gate == "FAIL" or sat_b == "WATCH":
-        return {
-            "final_rec": sat_rec or "🟡 WATCH (BELOW 200SMA)",
-            "final_bucket": "WATCH",
-            "final_alloc": 0.0,
-            "reason": f"Saturday gate ({gate})",
-        }
-    if gate == "WAIT_FOR_CONFIRMATION":
-        return {
-            "final_rec": "🟡 WAIT FOR CONFIRMATION",
-            "final_bucket": "WATCH",
-            "final_alloc": 0.0,
-            "reason": "Extended near highs without volume confirmation",
-        }
-    if sat_b == "SELL" or "AVOID" in (sat_rec or "").upper():
-        return {
-            "final_rec": "🔴 AVOID",
-            "final_bucket": "SELL",
-            "final_alloc": 0.0,
-            "reason": "Saturday AVOID",
-        }
-    if ui_b == "SELL" or "AVOID" in (ui_rec or "").upper():
-        return {
-            "final_rec": "🔴 AVOID (LIVE VETO)",
-            "final_bucket": "SELL",
-            "final_alloc": 0.0,
-            "reason": "Dashboard AVOID veto",
-        }
-
-    has_conflict = (ui_b != "BUY") or ema_bearish or sent_veto
-    if has_conflict:
-        alloc = round(float(sat_alloc or 0.0) * 0.5, 2) if allow_conflict_half_size else 0.0
-        reasons = []
-        if ui_b != "BUY":
-            reasons.append(f"UI={ui_b}")
-        if ema_bearish:
-            reasons.append("8/20 EMA bearish")
-        if sent_veto:
-            reasons.append(f"sentiment={sentiment_score:.2f}")
-        return {
-            "final_rec": "🟡 WAIT (CONFLICT)",
-            "final_bucket": "WATCH",
-            "final_alloc": alloc,
-            "reason": ", ".join(reasons) if reasons else "Conflict",
-        }
-
-    caps = [a for a in (sat_alloc, ui_alloc) if a is not None and a >= 0]
-    final_alloc = round(min(caps), 2) if caps else 0.0
-    if gate == "BELOW_200SMA":
-        final_alloc = round(final_alloc * 0.5, 2)
-        return {
-            "final_rec": "🟢 BUY (0.5x 200SMA)",
-            "final_bucket": "BUY",
-            "final_alloc": final_alloc,
-            "reason": "Aligned (200SMA 0.5x starter)",
-        }
-    return {
-        "final_rec": "🟢 BUY",
-        "final_bucket": "BUY",
-        "final_alloc": final_alloc,
-        "reason": "Aligned (Saturday + Live)",
-    }
-
-
-def evaluate_two_key_decision(
+def evaluate_ticker(
     ticker: str,
     cfg: AnalyzerConfig,
     spy_returns: pd.Series,
     vix: float,
-    live_sentiment: dict | None = None,
-    has_live_feeds: bool = False,
+    sentiment_data: dict | None = None,
 ) -> dict | None:
-    """
-    Single headless/UI two-key evaluator:
-    - Key 1: Headless/Saturday engine in PROXY_MODE (no external sentiment).
-    - Key 2: Live-catalyst engine using Finnhub/Groq sentiment if available (fail-closed if missing).
-    """
-    sat_cfg = AnalyzerConfig(
-        enable_bounce_buy=cfg.enable_bounce_buy,
-        bounce_rsi_max=cfg.bounce_rsi_max,
-        bounce_bb_max=cfg.bounce_bb_max,
-        bounce_alt_rsi_max=cfg.bounce_alt_rsi_max,
-        bounce_alt_bb_max=cfg.bounce_alt_bb_max,
-        bounce_target_mult=cfg.bounce_target_mult,
-        bounce_size_mult=cfg.bounce_size_mult,
-        weekly_budget=cfg.weekly_budget,
-        max_positions_per_week=cfg.max_positions_per_week,
-        proxy_mode=True,
-        require_exit_alarms=cfg.require_exit_alarms,
-    )
-    sat_result = analyze_ticker(ticker, sat_cfg, get_trading_recommendation, spy_returns, vix)
-    if not sat_result:
-        return None
-    sat_payload, sat_rec_dict = sat_result
+    """The one final decision used by the dashboard, the daily tracker and the Saturday email.
 
-    fetched_sentiment, fetched_live = fetch_headless_sentiment(ticker) if live_sentiment is None else (live_sentiment, has_live_feeds)
-    live_proxy, live_mode_label = resolve_run_mode(fetched_sentiment, has_live_feeds=fetched_live)
-    live_cfg = AnalyzerConfig(
-        enable_bounce_buy=cfg.enable_bounce_buy,
-        bounce_rsi_max=cfg.bounce_rsi_max,
-        bounce_bb_max=cfg.bounce_bb_max,
-        bounce_alt_rsi_max=cfg.bounce_alt_rsi_max,
-        bounce_alt_bb_max=cfg.bounce_alt_bb_max,
-        bounce_target_mult=cfg.bounce_target_mult,
-        bounce_size_mult=cfg.bounce_size_mult,
-        weekly_budget=cfg.weekly_budget,
-        max_positions_per_week=cfg.max_positions_per_week,
-        proxy_mode=live_proxy,
-        require_exit_alarms=cfg.require_exit_alarms,
-    )
-    live_result = analyze_ticker(
+    Returns {"payload": inputs, "rec": decision}, or None when there is no price data.
+    News can only block a BUY. If no sentiment is passed in, it is fetched when the news
+    keys are available, and skipped when they are not.
+    """
+    if sentiment_data is None:
+        sentiment_data, _ = fetch_headless_sentiment(ticker)
+    result = analyze_ticker(
         ticker,
-        live_cfg,
+        cfg,
         get_trading_recommendation,
         spy_returns,
         vix,
-        sentiment_data=fetched_sentiment,
-        has_live_feeds=fetched_live,
+        sentiment_data=sentiment_data,
+        has_live_feeds=sentiment_data is not None,
     )
-    if not live_result:
+    if not result:
         return None
-    live_payload, live_rec_dict = live_result
+    payload, rec = result
+    return {"payload": payload, "rec": rec}
 
-    sat_bucket = str(sat_rec_dict.get("signal_bucket", "WATCH")).upper()
-    sat_rec_text = str(sat_rec_dict.get("recommendation", "🟡 WATCH"))
-    sat_alloc = float(sat_rec_dict.get("alloc_usd", 0.0) or 0.0)
 
-    ui_bucket = str(live_rec_dict.get("signal_bucket", "WATCH")).upper()
-    ui_rec_text = str(live_rec_dict.get("recommendation", "🟡 WATCH"))
-    ui_alloc = float(live_rec_dict.get("alloc_usd", 0.0) or 0.0)
+def select_daily_list(evaluations: list[dict], cfg: AnalyzerConfig) -> tuple[list[dict], list[dict]]:
+    """Split BUYs into (shortlist, also_qualified): best scores first, within the budget.
 
-    gate_status = str(live_payload.get("gate_status") or sat_payload.get("gate_status") or "PASS")
-    ema_status = str(live_payload.get("ema_status") or sat_payload.get("ema_status") or "")
-    sentiment_score = (
-        float(fetched_sentiment["sentiment_score"])
-        if isinstance(fetched_sentiment, dict) and fetched_sentiment.get("sentiment_score") is not None
-        else None
-    )
-
-    gated = combine_two_keys(
-        sat_bucket=sat_bucket,
-        sat_rec=sat_rec_text,
-        sat_alloc=sat_alloc,
-        gate_status=gate_status,
-        ui_rec=ui_rec_text,
-        ui_bucket=ui_bucket,
-        ema_status=ema_status,
-        sentiment_score=sentiment_score,
-        ui_alloc=ui_alloc,
-        allow_conflict_half_size=False,
-    )
-
-    merged_rec = dict(sat_rec_dict)
-    merged_rec["recommendation"] = gated["final_rec"]
-    merged_rec["signal_bucket"] = gated["final_bucket"]
-    merged_rec["alloc_usd"] = gated["final_alloc"]
-    merged_rec["gate_reason"] = gated["reason"]
-    merged_rec["live_mode"] = live_mode_label
-    merged_rec["two_key_gate"] = gated
-
-    return {
-        "payload": live_payload,
-        "sat_rec": sat_rec_dict,
-        "live_rec": live_rec_dict,
-        "rec": merged_rec,
-        "gated": gated,
-    }
+    Each item needs "ticker" and "rec". Every BUY gets an "alloc_usd" key: the dollars to
+    use, or 0 when it only also-qualified.
+    """
+    buys = [e for e in evaluations if e["rec"]["signal_bucket"] == "BUY"]
+    buys.sort(key=lambda e: (-e["rec"]["net_score"], e["ticker"]))
+    remaining = float(cfg.weekly_budget)
+    shortlist, also_qualified = [], []
+    for item in buys:
+        alloc = round(min(float(item["rec"]["alloc_usd"]), remaining), 2)
+        if len(shortlist) < cfg.max_positions_per_week and alloc > 0:
+            item["alloc_usd"] = alloc
+            remaining = round(remaining - alloc, 2)
+            shortlist.append(item)
+        else:
+            item["alloc_usd"] = 0.0
+            also_qualified.append(item)
+    return shortlist, also_qualified
