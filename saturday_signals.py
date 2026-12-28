@@ -8,6 +8,7 @@ from email.mime.text import MIMEText
 import gspread
 from google.oauth2.service_account import Credentials
 
+import trade_log
 from analysis_engine import AnalyzerConfig, evaluate_ticker, fetch_market_context, select_daily_list
 
 
@@ -98,6 +99,7 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
             "Target_Price": rec["target_price"],
             "Gate_Status": payload["gate_status"],
             "Reason": rec["gate_reason"],
+            "Setup_Type": rec.get("setup_type", ""),
             "bucket": rec["signal_bucket"],
             "score": rec["net_score"],
         }
@@ -119,32 +121,20 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
 
 
 def main():
+    dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     sheet_id = os.environ["SHEETS_SPREADSHEET_ID"]
     client = get_sheet_client()
     spreadsheet = client.open_by_key(sheet_id)
 
-    watchlist_ws = get_or_create_worksheet(
-        spreadsheet,
-        "Watchlist",
-        ["Ticker", "Active (Yes/No)", "Status", "Last_Signal", "Last_Alert_Date"],
-    )
-    signals_ws = get_or_create_worksheet(
-        spreadsheet,
-        "Saturday_Signals",
-        [
-            "Run_Date",
-            "Ticker",
-            "Signal",
-            "Alloc_USD",
-            "Spot",
-            "Entry_Low",
-            "Entry_High",
-            "Stop_Loss",
-            "Target_Price",
-            "Gate_Status",
-            "Reason",
-        ],
-    )
+    if dry_run:
+        # Only read: don't create the tab if it is missing
+        watchlist_ws = spreadsheet.worksheet("Watchlist")
+    else:
+        watchlist_ws = get_or_create_worksheet(
+            spreadsheet,
+            "Watchlist",
+            ["Ticker", "Active (Yes/No)", "Status", "Last_Signal", "Last_Alert_Date"],
+        )
 
     wl_rows = watchlist_ws.get_all_values()
     tickers = []
@@ -176,22 +166,13 @@ def main():
 
     signal_rows = build_rows(tickers, cfg, spy_returns, vix, run_date)
 
-    headers_out = [
-        "Run_Date",
-        "Ticker",
-        "Signal",
-        "Alloc_USD",
-        "Spot",
-        "Entry_Low",
-        "Entry_High",
-        "Stop_Loss",
-        "Target_Price",
-        "Gate_Status",
-        "Reason",
-    ]
-    values_to_append = [[r.get(h, "") for h in headers_out] for r in signal_rows]
-    if values_to_append:
-        signals_ws.append_rows(values_to_append, value_input_option="USER_ENTERED")
+    if dry_run:
+        print("Dry run: nothing written to the sheet and no email sent.")
+        for r in signal_rows:
+            print(r)
+        return
+
+    added, refreshed, left_alone = trade_log.record_signals(spreadsheet, signal_rows, "Saturday")
 
     buy_rows = [r for r in signal_rows if r["Alloc_USD"] > 0]
     other_rows = [r for r in signal_rows if r["bucket"] == "BUY" and r["Alloc_USD"] <= 0]
@@ -248,7 +229,10 @@ def main():
     text_body = "\n".join(text_lines)
 
     send_email(subject, html_body, text_body)
-    print(f"Done. Appended {len(values_to_append)} rows and sent email: {subject}")
+    print(
+        f"Done. Added {added} rows, refreshed {refreshed}, left {left_alone} with trades alone. "
+        f"Sent email: {subject}"
+    )
 
 
 if __name__ == "__main__":

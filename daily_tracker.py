@@ -9,6 +9,7 @@ import gspread
 import yfinance as yf
 from google.oauth2.service_account import Credentials
 
+import trade_log
 from analysis_engine import AnalyzerConfig, evaluate_ticker, fetch_market_context, select_daily_list
 
 
@@ -156,7 +157,10 @@ def main():
 
         if rec["signal_bucket"] == "BUY":
             evaluations.append(
-                {"ticker": ticker, "rec": rec, "row": r_idx, "status": status, "live_price": live_price}
+                {
+                    "ticker": ticker, "rec": rec, "payload": evaluation["payload"],
+                    "row": r_idx, "status": status, "live_price": live_price,
+                }
             )
             continue
 
@@ -179,10 +183,39 @@ def main():
         if e["status"] == "ALERTED_BUY":
             updates.append((e["row"], "Status", "WATCH"))
 
+    buy_signals = [
+        {
+            "Run_Date": today_str,
+            "Ticker": e["ticker"],
+            "Signal": f"{e['rec']['signal_bucket']} | {e['rec']['recommendation']}",
+            "Alloc_USD": e["alloc_usd"],
+            "Spot": e["live_price"] if e["live_price"] is not None else e["payload"]["price"],
+            "Entry_Low": e["rec"]["entry_zone_low"],
+            "Entry_High": e["rec"]["entry_zone_high"],
+            "Stop_Loss": e["rec"]["stop_loss"],
+            "Target_Price": e["rec"]["target_price"],
+            "Gate_Status": e["payload"]["gate_status"],
+            "Reason": f"{e['rec']['entry_status']} | {e['rec']['gate_reason']}",
+            "Setup_Type": e["rec"].get("setup_type", ""),
+        }
+        for e in shortlist + also_qualified
+    ]
+
     # Batch-write updates back to Watchlist
     for row_num, col_name, value in updates:
         if col_name in col:
             sheet.update_cell(row_num, col[col_name] + 1, value)
+
+    # Record new BUYs next to the Saturday ones. A problem here must not stop
+    # the email, because it also carries the exit alerts.
+    if buy_signals:
+        try:
+            trade_log.record_signals(sheet.spreadsheet, buy_signals, "Daily")
+        except Exception as exc:
+            print(f"Could not record BUYs in the sheet: {exc}")
+            watchlist_summary.append(
+                "Today's BUYs could not be recorded in the Saturday_Signals tab. See the job log."
+            )
 
     # Build & send Daily Summary email
     subject = f"Daily Options Tracker Summary ({today_str})"

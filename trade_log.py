@@ -1,0 +1,249 @@
+"""Records signals, trades and outcomes in the Saturday_Signals tab.
+
+The scripts fill in the signal columns, you fill in the trade columns, and
+Google Sheets works out the result columns with ordinary formulas. The scripts
+never write to the trade columns.
+"""
+from datetime import date, datetime, timedelta
+
+import gspread
+from gspread.utils import rowcol_to_a1
+
+SIGNALS_TAB = "Saturday_Signals"
+SCORECARD_TAB = "Scorecard"
+
+# Filled in by the scripts
+SIGNAL_COLUMNS = [
+    "Run_Date", "Ticker", "Signal", "Alloc_USD", "Spot", "Entry_Low", "Entry_High",
+    "Stop_Loss", "Target_Price", "Gate_Status", "Reason", "Setup_Type", "Source",
+]
+# Filled in by you
+TRADE_COLUMNS = [
+    "Traded", "Instrument", "Entry_Date", "Entry_Price", "Quantity",
+    "Exit_Date", "Exit_Price", "Exit_Reason",
+]
+# Worked out by the sheet
+RESULT_COLUMNS = ["Invested_USD", "PnL_USD", "PnL_Pct", "Result"]
+ALL_COLUMNS = SIGNAL_COLUMNS + TRADE_COLUMNS + RESULT_COLUMNS
+
+DROPDOWNS = {
+    "Traded": ["Yes", "No"],
+    "Instrument": ["Stock", "Call option"],
+    "Exit_Reason": ["Target hit", "Stop hit", "Other"],
+}
+
+
+def to_date(value):
+    """Turn a sheet date (serial number or typed text) into a date, else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return date(1899, 12, 30) + timedelta(days=int(value))
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(str(value).strip(), fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def to_number(value):
+    try:
+        return float(str(value).replace("$", "").replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _column_letter(index):
+    return rowcol_to_a1(1, index + 1)[:-1]
+
+
+def _result_formulas(col, row):
+    ref = {name: f"{_column_letter(col[name])}{row}" for name in TRADE_COLUMNS + RESULT_COLUMNS}
+    # One option contract covers 100 shares
+    size = f'{ref["Quantity"]}*IF({ref["Instrument"]}="Call option",100,1)'
+    entry, exit_ = ref["Entry_Price"], ref["Exit_Price"]
+    invested, pnl = ref["Invested_USD"], ref["PnL_USD"]
+    return {
+        "Invested_USD": f'=IF(OR({entry}="",{ref["Quantity"]}=""),"",{entry}*{size})',
+        "PnL_USD": f'=IF(OR({invested}="",{exit_}=""),"",({exit_}-{entry})*{size})',
+        "PnL_Pct": f'=IF({pnl}="","",{pnl}/{invested})',
+        "Result": (
+            f'=IF({ref["Traded"]}<>"Yes","",IF({pnl}="","Open",'
+            f'IF({pnl}>0,"Success",IF({pnl}<0,"Failed","Break-even"))))'
+        ),
+    }
+
+
+def _get_cell(row, index):
+    return row[index] if index < len(row) else ""
+
+
+def _plain(value):
+    """Convert numpy numbers to ordinary ones so they can be sent to Google."""
+    return value.item() if hasattr(value, "item") else value
+
+
+def _write_cells(ws, cells):
+    """cells is a list of (row, column index, value)."""
+    if cells:
+        ws.batch_update(
+            [{"range": rowcol_to_a1(r, c + 1), "values": [[_plain(v)]]} for r, c, v in cells],
+            value_input_option="USER_ENTERED",
+        )
+
+
+def open_signals_tab(spreadsheet):
+    """Open the tab, adding any missing columns to the right of existing ones."""
+    try:
+        ws = spreadsheet.worksheet(SIGNALS_TAB)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=SIGNALS_TAB, rows=200, cols=len(ALL_COLUMNS) + 2)
+
+    headers = [str(h).strip() for h in ws.row_values(1)]
+    missing = [name for name in ALL_COLUMNS if name not in headers]
+    if missing:
+        first_new = len(headers)
+        needed = first_new + len(missing)
+        if ws.col_count < needed:
+            ws.add_cols(needed - ws.col_count)
+        _write_cells(ws, [(1, first_new + i, name) for i, name in enumerate(missing)])
+        headers += missing
+        _format_columns(spreadsheet, ws, headers, missing)
+    col = {name: headers.index(name) for name in ALL_COLUMNS}
+    _add_scorecard(spreadsheet, col)
+    return ws, col
+
+
+def _format_columns(spreadsheet, ws, headers, names):
+    requests = []
+    for name in names:
+        index = headers.index(name)
+        cells = {
+            "sheetId": ws.id, "startRowIndex": 1,
+            "startColumnIndex": index, "endColumnIndex": index + 1,
+        }
+        if name in DROPDOWNS:
+            requests.append({"setDataValidation": {"range": cells, "rule": {
+                "condition": {
+                    "type": "ONE_OF_LIST",
+                    "values": [{"userEnteredValue": v} for v in DROPDOWNS[name]],
+                },
+                "showCustomUi": True, "strict": True,
+            }}})
+        elif name in ("Entry_Date", "Exit_Date"):
+            requests.append({"setDataValidation": {"range": cells, "rule": {
+                "condition": {"type": "DATE_IS_VALID"}, "strict": True,
+            }}})
+        number_format = {
+            "PnL_Pct": {"type": "PERCENT", "pattern": "0.0%"},
+            "Entry_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
+            "Exit_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
+        }.get(name)
+        if number_format:
+            requests.append({"repeatCell": {
+                "range": cells,
+                "cell": {"userEnteredFormat": {"numberFormat": number_format}},
+                "fields": "userEnteredFormat.numberFormat",
+            }})
+    if requests:
+        spreadsheet.batch_update({"requests": requests})
+
+
+def _add_scorecard(spreadsheet, col):
+    """Create the Scorecard tab once. It updates itself through formulas."""
+    try:
+        spreadsheet.worksheet(SCORECARD_TAB)
+        return
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=SCORECARD_TAB, rows=20, cols=10)
+
+    def column(name):
+        letter = _column_letter(col[name])
+        return f"{SIGNALS_TAB}!${letter}$2:${letter}"
+
+    setup, result, pnl = column("Setup_Type"), column("Result"), column("PnL_USD")
+    rows = [["Setup", "Trades", "Open", "Success", "Failed", "Break-even", "Win rate", "Total profit USD"]]
+    outcomes = ("Open", "Success", "Failed", "Break-even")
+
+    def win_rate(n):
+        return f'=IF(SUM(D{n}:F{n})=0,"",D{n}/SUM(D{n}:F{n}))'
+
+    for n, label, kind in ((2, "Trend BUY", "TREND"), (3, "Dip BUY", "DIP")):
+        rows.append([
+            label, f"=SUM(C{n}:F{n})",
+            *[f'=COUNTIFS({setup},"{kind}",{result},"{outcome}")' for outcome in outcomes],
+            win_rate(n), f'=SUMIFS({pnl},{setup},"{kind}",{result},"?*")',
+        ])
+    # Whatever is left over once Trend and Dip are taken off the total
+    rows.append([
+        "No setup recorded", *[f"={c}5-{c}2-{c}3" for c in "BCDEF"], win_rate(4), "=H5-H2-H3",
+    ])
+    rows.append([
+        "All trades", "=SUM(C5:F5)", *[f'=COUNTIF({result},"{outcome}")' for outcome in outcomes],
+        win_rate(5), f'=SUMIFS({pnl},{result},"?*")',
+    ])
+    _write_cells(ws, [(r, c, v) for r, row in enumerate(rows, 1) for c, v in enumerate(row)])
+    ws.format("G2:G5", {"numberFormat": {"type": "PERCENT", "pattern": "0%"}})
+
+
+def record_signals(spreadsheet, signals, source):
+    """Add signals, or refresh the same day's row when a job is run again.
+
+    A ticker whose row already holds anything you typed is left alone.
+    Returns (added, refreshed, left_alone).
+    """
+    ws, col = open_signals_tab(spreadsheet)
+    rows = ws.get_all_values(value_render_option="FORMULA")
+    cells = []
+
+    existing = {}
+    for number, row in enumerate(rows[1:], start=2):
+        ticker = str(_get_cell(row, col["Ticker"])).strip().upper()
+        if not ticker:
+            continue
+        # Rows from before this feature, or typed by hand, still need formulas
+        for name, formula in _result_formulas(col, number).items():
+            if _get_cell(row, col[name]) == "":
+                cells.append((number, col[name], formula))
+        # Rows from before this feature all came from the Saturday job
+        row_source = _get_cell(row, col["Source"]) or "Saturday"
+        key = (to_date(_get_cell(row, col["Run_Date"])), ticker, row_source)
+        traded = any(_get_cell(row, col[name]) != "" for name in TRADE_COLUMNS)
+        existing.setdefault(key, []).append((number, traded))
+
+    next_row = len(rows) + 1
+    added = refreshed = left_alone = 0
+    for signal in signals:
+        matches = existing.get((to_date(signal["Run_Date"]), signal["Ticker"], source), [])
+        if any(traded for _, traded in matches):
+            left_alone += 1
+            continue
+        if matches:
+            number = matches[0][0]
+            refreshed += 1
+        else:
+            number = next_row
+            next_row += 1
+            added += 1
+            for name, formula in _result_formulas(col, number).items():
+                cells.append((number, col[name], formula))
+        values = {**signal, "Source": source}
+        for name in SIGNAL_COLUMNS:
+            cells.append((number, col[name], values.get(name, "")))
+
+    if next_row - 1 > ws.row_count:
+        ws.add_rows(next_row - 1 - ws.row_count + 100)
+    _write_cells(ws, cells)
+    return added, refreshed, left_alone
+
+
+def invested_since(spreadsheet, first_day):
+    """Total dollars you put into trades entered on or after first_day."""
+    ws, col = open_signals_tab(spreadsheet)
+    total = 0.0
+    for row in ws.get_all_values(value_render_option="UNFORMATTED_VALUE")[1:]:
+        entered = to_date(_get_cell(row, col["Entry_Date"]))
+        invested = to_number(_get_cell(row, col["Invested_USD"]))
+        traded = str(_get_cell(row, col["Traded"])).strip().upper() == "YES"
+        if traded and invested is not None and entered and entered >= first_day:
+            total += invested
+    return total

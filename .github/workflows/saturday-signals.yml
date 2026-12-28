@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Run without writing to Google Sheets"
+        description: "Test run: no Google Sheet changes and no email"
         type: boolean
         default: false
 

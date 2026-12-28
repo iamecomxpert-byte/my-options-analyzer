@@ -117,7 +117,7 @@ class DailyList(unittest.TestCase):
 
 class FakeSheet:
     def __init__(self, rows):
-        self.rows, self.updates, self.appended = rows, [], []
+        self.rows, self.updates = rows, []
 
     def get_all_values(self):
         return self.rows
@@ -125,8 +125,6 @@ class FakeSheet:
     def update_cell(self, *args):
         self.updates.append(args)
 
-    def append_rows(self, rows, **_):
-        self.appended += rows
 
 
 PRICES = pd.DataFrame({"Close": [50.0, 50.0]})
@@ -152,14 +150,20 @@ class Emails(unittest.TestCase):
             [header, ["OWN", "YES", "ENTERED", "", "", "60", "90"]]
             + [[n, "YES", "ALERTED_BUY" if n == "T1" else "WATCH", "", "", "", ""] for n in self.names]
         )
-        sent = []
+        sheet.spreadsheet = None
+        sent, recorded = [], []
         with mock.patch.object(daily_tracker, "get_watchlist_sheet", lambda: sheet), \
              mock.patch.object(daily_tracker, "evaluate_ticker", fake_evaluate), \
              mock.patch.object(daily_tracker, "fetch_market_context", lambda: (None, 16.0)), \
              mock.patch.object(daily_tracker.yf, "Ticker", lambda t: mock.Mock(history=lambda period: PRICES)), \
+             mock.patch.object(daily_tracker.trade_log, "record_signals", lambda _, rows, source: recorded.extend(rows)), \
              mock.patch.object(daily_tracker, "send_summary_email", lambda *a: sent.append(a)):
             daily_tracker.main()
         subject, _, text = sent[0]
+        self.assertEqual(
+            [(r["Ticker"], r["Alloc_USD"], r["Setup_Type"]) for r in recorded],
+            [("T3", 500.0, "TREND"), ("DIP", 250.0, "DIP"), ("T2", 0.0, "TREND"), ("T1", 0.0, "TREND")],
+        )
         self.assertIn("2 BUY / 1 EXIT", subject)
         self.assertIn("OWN: STOP HIT", text)  # still sent although BAD failed
         buys = text.split("TODAY'S BUY LIST:")[1].split("ALSO QUALIFIED:")
@@ -175,6 +179,7 @@ class Emails(unittest.TestCase):
         self.assertEqual([r["Ticker"] for r in rows[:2]], ["T3", "DIP"])
         self.assertEqual(sum(r["Alloc_USD"] for r in rows), 750.0)
         self.assertEqual([r["bucket"] for r in rows].count("BUY"), 4)
+        self.assertEqual([r["Setup_Type"] for r in rows[:2]], ["TREND", "DIP"])
         self.assertEqual({r["Ticker"]: r["Signal"] for r in rows}["BAD"], "NO_DATA")
 
 

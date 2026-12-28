@@ -2408,7 +2408,7 @@ with t_dashboard:
                 st.info(f"📊 Elevated beta ({beta:.2f}) - Normal monitoring recommended.")
             
             if cfg.require_exit_alarms and "BUY" in decision['recommendation']:
-                st.warning("🔔 **Exit Alarms Required:** Set both your **stop-loss** and **profit-booking** alarms on your broker immediately after fill, then mark `Alarm_Set = YES` in `Signals_and_Actuals`.")
+                st.warning("🔔 **Exit Alarms Required:** Set both your **stop-loss** and **profit-booking** alarms on your broker immediately after fill, then record the trade in the `Saturday_Signals` tab of your Google Sheet.")
             if atm_entry and atm_strike:
                 st.markdown("#### 📈 Option Contract Recommendation")
                 col_o1, col_o2, col_o3 = st.columns(3)
