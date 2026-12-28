@@ -62,7 +62,6 @@ class DecisionRules(unittest.TestCase):
             (dict(ema_status="Bearish Separation"), "not in an uptrend"),
             (dict(upcoming_earnings={"days_until": 7}), "earnings are 7 days away"),
             (dict(upcoming_earnings={"days_until": 0}), "earnings are today"),
-            (dict(upcoming_earnings=None), "earnings date could not be found"),
         ):
             rec = decide(**change)
             self.check(rec, "ALMOST", "", 0.0)
@@ -71,11 +70,12 @@ class DecisionRules(unittest.TestCase):
         for days in (8, -1):
             self.check(decide(upcoming_earnings={"days_until": days}), "BUY", "TREND", 250.0)
 
-    def test_unknown_earnings_warning_when_not_blocked(self):
-        with mock.patch.object(ae, "BLOCK_UNKNOWN_EARNINGS", False):
-            rec = decide(upcoming_earnings=None)
+    def test_a_buy_shows_the_earnings_date_or_a_warning(self):
+        rec = decide(upcoming_earnings=None)
         self.check(rec, "BUY", "TREND", 250.0)
         self.assertIn("check it before buying", rec["gate_reason"])
+        rec = decide(upcoming_earnings={"date": "2027-01-28", "days_until": 31})
+        self.assertIn("Next earnings: 2027-01-28", rec["gate_reason"])
 
     def test_dips_need_the_long_term_uptrend_too(self):
         self.check(decide(**OVERSOLD, above_sma_200=False), "ALMOST", "", 0.0)

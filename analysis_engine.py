@@ -20,7 +20,6 @@ PRACTICE_SETUPS = ()            # setups listed here ("TREND", "DIP") are shown 
 EXIT_ATR = 3.0                  # stop and target: this many typical days' moves (ATR) from entry
 MAX_HOLD_DAYS = 40              # close a trade still open after this many trading days
 EARNINGS_BLOCK_DAYS = 7         # no new BUY when earnings are this close (not tested on past prices)
-BLOCK_UNKNOWN_EARNINGS = True   # no BUY when the earnings date can't be found; False = BUY with a warning
 RETRY_SECONDS = 2               # wait before asking Yahoo a second time
 BUY_WIN_RATE = 56               # % of past trades that won under this rule, large companies 2016-2026
 
@@ -644,8 +643,6 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
         when = {0: "today", 1: "tomorrow"}.get(earnings_days_until, f"{earnings_days_until} days away")
         missing.append(f"earnings are {when}")
     earnings_unknown = earnings_days_until is None
-    if earnings_unknown and BLOCK_UNKNOWN_EARNINGS:
-        missing.append("the earnings date could not be found")
 
     signal_type = "TREND"
     setup_type = ""
@@ -663,6 +660,8 @@ def get_trading_recommendation(data: dict, cfg: AnalyzerConfig = AnalyzerConfig(
             gate_reason = "Uptrend, with the price close to its 20-day average"
         if earnings_unknown:
             gate_reason += ". No earnings date was found, so check it before buying"
+        elif isinstance(upcoming_earnings, dict) and upcoming_earnings.get("date") and earnings_days_until >= 0:
+            gate_reason += f". Next earnings: {upcoming_earnings['date']}"
     else:
         gate_reason = "Not a BUY: " + "; ".join(missing)
         confidence = 50
