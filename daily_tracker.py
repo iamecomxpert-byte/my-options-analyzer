@@ -11,6 +11,70 @@ from google.oauth2.service_account import Credentials
 
 import analysis_engine as ae
 
+try:
+    from analysis_engine import combine_two_keys
+except ImportError:
+    try:
+        from saturday_signals import combine_two_keys
+    except ImportError:
+
+        def combine_two_keys(
+            sat_bucket: str,
+            sat_rec: str,
+            sat_alloc: float,
+            gate_status: str,
+            ui_rec: str,
+            ui_bucket: str,
+            ema_status: str = "",
+            sentiment_score: float | None = None,
+            ui_alloc: float | None = None,
+            allow_conflict_half_size: bool = False,
+        ) -> dict:
+            sat_b = (sat_bucket or "WATCH").upper()
+            ui_b = (ui_bucket or "WATCH").upper()
+            gate = (gate_status or "PASS").upper()
+            ema_bearish = "BEAR" in (ema_status or "").upper()
+            sent_veto = sentiment_score is not None and sentiment_score <= -0.5
+
+            if gate == "BELOW_200SMA" or sat_b == "WATCH":
+                return {
+                    "final_rec": sat_rec or "🟡 WATCH (BELOW 200SMA)",
+                    "final_bucket": "WATCH",
+                    "final_alloc": 0.0,
+                    "reason": f"Saturday gate ({gate})",
+                }
+            if sent_veto:
+                return {
+                    "final_rec": "🔴 AVOID (SENTIMENT)",
+                    "final_bucket": "SELL",
+                    "final_alloc": 0.0,
+                    "reason": f"Sentiment veto ({sentiment_score})",
+                }
+            if ui_b == "SELL" or gate == "FAIL":
+                return {
+                    "final_rec": ui_rec or "🔴 AVOID",
+                    "final_bucket": "SELL",
+                    "final_alloc": 0.0,
+                    "reason": f"UI/Gate veto ({ui_b}/{gate})",
+                }
+            if sat_b == "BUY" and ui_b == "BUY" and not ema_bearish:
+                alloc = float(sat_alloc or 0.0)
+                if ui_alloc is not None:
+                    alloc = min(alloc, float(ui_alloc)) if alloc > 0 else float(ui_alloc)
+                return {
+                    "final_rec": sat_rec or ui_rec or "🟢 BUY",
+                    "final_bucket": "BUY",
+                    "final_alloc": alloc,
+                    "reason": "Two-key BUY",
+                }
+            reason = "8/20 EMA bearish" if ema_bearish else f"Conflict ({sat_b} vs {ui_b})"
+            return {
+                "final_rec": "🟡 WAIT (CONFLICT)",
+                "final_bucket": "WATCH",
+                "final_alloc": 0.0,
+                "reason": reason,
+            }
+
 
 # ---------- Google Sheets Helpers ----------
 def get_watchlist_sheet():
@@ -32,6 +96,18 @@ def parse_float(val):
         return float(s) if s else None
     except ValueError:
         return None
+
+
+def infer_ema_status(payload: dict, rec: dict) -> str:
+    ema_status = str(payload.get("ema_status") or rec.get("ema_status") or "").strip()
+    if ema_status:
+        return ema_status
+    factors = rec.get("factor_details") or []
+    for item in factors:
+        text = str(item)
+        if "8/20 EMA" in text and "BEAR" in text.upper():
+            return "Bearish"
+    return ""
 
 
 # ---------- Email Helper ----------
@@ -95,7 +171,6 @@ def main():
         last_alert_date = cell(row, "Last_Alert_Date")
 
         try:
-            # Fast price check for ENTERED positions
             t_hist = yf.Ticker(ticker).history(period="5d")
             live_price = float(t_hist["Close"].iloc[-1]) if not t_hist.empty else None
         except Exception as exc:
@@ -124,7 +199,7 @@ def main():
                     )
             continue
 
-        # --- Case 2: WATCH / ALERTED_BUY -> run signal engine ---
+        # --- Case 2: WATCH / ALERTED_BUY -> run signal engine + two-key gate ---
         if cfg is not None and rec_fn is not None and hasattr(ae, "analyze_ticker"):
             result = ae.analyze_ticker(ticker, cfg, rec_fn, spy_returns, vix)
         else:
@@ -135,11 +210,32 @@ def main():
             continue
 
         payload, rec = result
-        rec_text = str(rec.get("recommendation", "WAIT"))
-        bucket = str(
+        raw_rec_text = str(rec.get("recommendation", "WAIT"))
+        raw_bucket = str(
             rec.get("signal_bucket")
-            or ("BUY" if "BUY" in rec_text else ("SELL" if "AVOID" in rec_text else "WATCH"))
+            or ("BUY" if "BUY" in raw_rec_text else ("SELL" if "AVOID" in raw_rec_text else "WATCH"))
         )
+        raw_alloc = float(rec.get("alloc_usd", 0.0) or 0.0)
+        gate_status = str(payload.get("gate_status") or rec.get("gate_status") or "PASS")
+        ema_status = infer_ema_status(payload, rec)
+
+        gated = combine_two_keys(
+            sat_bucket=raw_bucket,
+            sat_rec=raw_rec_text,
+            sat_alloc=raw_alloc,
+            gate_status=gate_status,
+            ui_rec=str(payload.get("ui_rec") or raw_rec_text),
+            ui_bucket=str(payload.get("ui_bucket") or raw_bucket),
+            ema_status=ema_status,
+            sentiment_score=payload.get("sentiment_score"),
+            ui_alloc=payload.get("ui_alloc", raw_alloc),
+            allow_conflict_half_size=False,
+        )
+
+        rec_text = str(gated.get("final_rec", raw_rec_text))
+        bucket = str(gated.get("final_bucket", raw_bucket)).upper()
+        gate_reason = str(gated.get("reason", ""))
+
         entry_low = rec.get("entry_zone_low", "")
         entry_high = rec.get("entry_zone_high", "")
         stop_loss = rec.get("stop_loss", "")
@@ -150,15 +246,18 @@ def main():
 
         if bucket == "BUY":
             if status != "ALERTED_BUY" or last_alert_date != today_str:
+                spot_str = f"${live_price:.2f}" if live_price is not None else "N/A"
                 new_buys.append(
-                    f"{ticker}: {rec_text} | Spot: ${live_price:.2f} | "
+                    f"{ticker}: {rec_text} | Spot: {spot_str} | "
                     f"Entry: {entry_low}-{entry_high} | Stop: {stop_loss} | Target: {target}"
                 )
                 updates.append((r_idx, "Status", "ALERTED_BUY"))
                 updates.append((r_idx, "Last_Alert_Date", today_str))
         else:
+            if status == "ALERTED_BUY":
+                updates.append((r_idx, "Status", "WATCH"))
             watchlist_summary.append(
-                f"{ticker} [{status}] — {rec_text} | Entry ref: {entry_low}-{entry_high} | Stop: {stop_loss}"
+                f"{ticker} [{bucket}] — {rec_text} ({gate_reason}) | Entry ref: {entry_low}-{entry_high} | Stop: {stop_loss}"
             )
 
     # Batch-write updates back to Watchlist
