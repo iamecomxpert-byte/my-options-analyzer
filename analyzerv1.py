@@ -54,11 +54,18 @@ def load_final_decision(ticker, cfg, sentiment_data):
     """Return {"payload", "rec"} for the ticker, or None when its data can't be loaded."""
     score = sentiment_data.get("sentiment_score") if sentiment_data else None
     try:
-        return get_final_decision(
+        evaluation = get_final_decision(
             ticker, cfg.weekly_budget, cfg.max_positions_per_week, cfg.enable_bounce_buy,
             cfg.bounce_target_mult, cfg.bounce_size_mult, cfg.proxy_mode,
             float(score) if score is not None else None,
         )
+        # Temporary: Trend BUYs are $0 practice trades. Delete once analysis_engine returns $0 itself.
+        if evaluation and evaluation["rec"]["setup_type"] == "TREND":
+            evaluation["rec"].update(
+                recommendation="🔵 TREND BUY (PRACTICE)", rec_color="orange",
+                alloc_usd=0.0, est_shares=0, position_size="Practice trade ($0)", position_emoji="🔵",
+            )
+        return evaluation
     except Exception as exc:
         st.warning(f"Could not load the final decision for {ticker}: {str(exc)[:100]}")
         return None
@@ -2156,93 +2163,29 @@ with t_dashboard:
 
 
         # ============================================================
-        # NEW: UPCOMING EVENTS SECTION (in Dashboard tab)
+        # UPCOMING EARNINGS AND NEWS HEADLINES
         # ============================================================
         st.divider()
-        st.subheader("📅 Upcoming Events (Next 10 Days)")
-        
-        # Get economic events
-        economic_events = get_economic_events(days_ahead=10)
+        st.subheader("📅 Upcoming Earnings and Economic News")
+
+        economic_news = get_economic_events(days_ahead=10)
         upcoming_earnings = get_upcoming_earnings(st.session_state.current_ticker, days_ahead=10)
-        
-        if economic_events or upcoming_earnings:
-            
-            # Display economic events
-            if economic_events:
-                for event in economic_events[:8]:  # Show top 8 events
-                    days_until = event.get('days_until', 0)
-                    impact = event.get('impact', 'Low')
-                    event_name = event.get('event', 'Unknown Event')
-                    
-                    # Color code by impact
-                    if impact == 'High':
-                        icon = "🔴"
-                        bg_color = "rgba(220, 53, 69, 0.1)"
-                    elif impact == 'Medium':
-                        icon = "🟡"
-                        bg_color = "rgba(255, 193, 7, 0.1)"
-                    else:
-                        icon = "🟢"
-                        bg_color = "rgba(40, 167, 69, 0.1)"
-                    
-                    # Build display
-                    if days_until == 0:
-                        days_text = "TODAY"
-                        urgency = "🔥 "
-                    elif days_until <= 3:
-                        days_text = f"{days_until} days"
-                        urgency = "⚠️ "
-                    else:
-                        days_text = f"{days_until} days"
-                        urgency = ""
-                    
-                    # Additional info
-                    actual = event.get('actual', '')
-                    forecast = event.get('forecast', '')
-                    previous = event.get('previous', '')
-                    unit = event.get('unit', '')
-                    
-                    details = []
-                    if actual:
-                        details.append(f"Actual: {actual} {unit}".strip())
-                    if forecast:
-                        details.append(f"Forecast: {forecast} {unit}".strip())
-                    if previous:
-                        details.append(f"Previous: {previous} {unit}".strip())
-                    
-                    detail_str = " | ".join(details) if details else ""
-                    
-                    st.markdown(f"""
-                    <div style="border-left: 4px solid {'#dc3545' if impact == 'High' else '#ffc107' if impact == 'Medium' else '#28a745'}; 
-                                padding: 8px 12px; margin: 4px 0; background-color: {bg_color}; border-radius: 4px;">
-                        <span style="font-weight:600;">{icon} {event_name}</span>
-                        <span style="margin-left: 15px; font-size:0.85rem; opacity:0.8;">📅 {days_text}</span>
-                        <span style="margin-left: 10px; font-size:0.8rem; background: rgba(0,0,0,0.1); padding: 0 8px; border-radius: 10px;">{impact} Impact</span>
-                        {f"<span style='margin-left: 10px; font-size:0.8rem; opacity:0.7;'>{detail_str}</span>" if detail_str else ""}
-                    </div>
-                    """, unsafe_allow_html=True)
-            
-            # Display earnings event
-            if upcoming_earnings:
-                days_until = upcoming_earnings.get('days_until', 0)
-                if days_until == 0:
-                    days_text = "TODAY"
-                else:
-                    days_text = f"{days_until} days"
-                
-                st.warning(f"🔴 **EARNINGS** for {st.session_state.current_ticker} in {days_text} - HIGH VOLATILITY EXPECTED")
-                st.caption("⚠️ Consider IV premium and potential post-earnings moves")
-            
-            # Event impact summary
-            if economic_events:
-                high_impact_count = sum(1 for e in economic_events if e.get('impact') == 'High' and 0 <= e.get('days_until', 99) <= 10)
-                if high_impact_count >= 2:
-                    st.warning(f"⚠️ {high_impact_count} high-impact events in the next 10 days - Consider reducing position size")
-                elif high_impact_count >= 1:
-                    st.info(f"📊 {high_impact_count} high-impact event in the next 10 days - Adjust entry timing")
+
+        if upcoming_earnings:
+            days_until = upcoming_earnings.get('days_until', 0)
+            days_text = "today" if days_until == 0 else f"in {days_until} day{'s' if days_until != 1 else ''}"
+            st.warning(f"🔴 **{st.session_state.current_ticker} reports earnings {days_text}.** The price can move sharply.")
+        elif earnings_date is None:
+            st.info("No earnings date was found. Check it yourself before buying.")
         else:
-            st.info("No major economic events detected in the next 10 days")
-            
+            st.info("No earnings in the next 10 days.")
+
+        if economic_news:
+            st.markdown("**Economic headlines published today**")
+            st.caption("These are news stories, not scheduled events. They don't affect the decision or the amount to spend.")
+            for article in economic_news[:8]:
+                st.text(f"• {article['event']} ({article['source']})")
+
         # ============================================================
         # HISTORICAL PRICE CHART (MOVED FROM TECHNICAL TAB)
         # ============================================================
@@ -2357,6 +2300,8 @@ with t_dashboard:
             "BUY NOW": "Buy now: the price is inside the entry zone.",
             "WAIT FOR PRICE": f"Wait: buy only between ${decision['entry_zone_low']:.2f} and ${decision['entry_zone_high']:.2f}.",
         }.get(decision["entry_status"], "No position to take today.")
+        if decision["entry_status"] and decision["alloc_usd"] <= 0:
+            entry_text = "Practice trade only: don't put money in."
 
         st.markdown(f"""
         <div style="border: 2px solid {color_map[rec_color]}; padding: 20px; border-radius: 10px; background-color: {bg_color_map[rec_color]}; margin-bottom: 15px;">
@@ -2446,7 +2391,7 @@ with t_dashboard:
             elif beta > 1.2:
                 st.info(f"📊 Elevated beta ({beta:.2f}) - Normal monitoring recommended.")
             
-            if cfg.require_exit_alarms and "BUY" in decision['recommendation']:
+            if cfg.require_exit_alarms and strategy_summary["plan"] and not strategy_summary["plan"]["practice"]:
                 st.warning("🔔 **Exit Alarms Required:** Set both your **stop-loss** and **profit-booking** alarms on your broker immediately after fill, then record the trade in the `Saturday_Signals` tab of your Google Sheet.")
             if atm_entry and atm_strike:
                 st.markdown("#### 📈 Option Contract Recommendation")
@@ -2515,12 +2460,9 @@ MACRO CONTEXT:
                 events_context = ""
                 economic_events = get_economic_events(days_ahead=10)
                 if economic_events:
-                    events_context = "UPCOMING ECONOMIC EVENTS (Next 10 Days):\n"
+                    events_context = "ECONOMIC HEADLINES ALREADY PUBLISHED (news stories, not scheduled events):\n"
                     for event in economic_events[:5]:  # Top 5 events
-                        days_until = event.get('days_until', 0)
-                        impact = event.get('impact', 'Low')
-                        event_name = event.get('event', 'Unknown')
-                        events_context += f"- {event_name}: {days_until} days away ({impact} impact)\n"
+                        events_context += f"- {event.get('event', 'Unknown')}\n"
                 
                 # Add earnings event
                 earnings_event = get_upcoming_earnings(st.session_state.current_ticker, days_ahead=10)
@@ -2572,9 +2514,9 @@ Provide a 3-4 sentence insight that:
 1. Acknowledges the macro environment and how it affects this trade
 2. Mentions the sector context and any relevant sector trends
 3. INCORPORATES ANY RECENT STOCK-SPECIFIC NEWS OR CATALYSTS (this is critical!)
-4. INCORPORATES UPCOMING ECONOMIC EVENTS AND HOW THEY MIGHT IMPACT THIS STOCK
+4. Mentions upcoming earnings and any economic headlines that matter for this stock
 5. Explains the key reason for the recommendation
-6. Gives a clear, actionable takeaway
+6. Ends with a takeaway that matches this rule: {strategy_summary['ai_rule']}
 
 Keep it professional, concise, and actionable. Focus on the intersection of macro trends, sector performance, stock catalysts, upcoming events, and this specific stock.
 """
@@ -2608,8 +2550,8 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         
         if is_pullback_scenario:
             st.divider()
-            st.subheader("🎯 Pullback Entry Estimates")
-            st.caption("Based on ATR, RSI, Bollinger Bands, and Max Pain analysis")
+            st.subheader("🎯 Possible Pullback Levels")
+            st.caption("For reference only, based on ATR, RSI, Bollinger Bands and Max Pain. For what to do, follow the Strategy Summary at the top of this page.")
             
             curr_indicators, _ = get_technicals(hist_data)
             
@@ -2631,7 +2573,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
             
             with col_e1:
                 st.metric(
-                    "🎯 Optimal Entry Price", 
+                    "🎯 Estimated Pullback Price", 
                     f"${pullback_data['estimated_entry']:.2f}",
                     delta=f"-{pullback_data['estimated_pullback_pct']:.1f}% from current"
                 )
@@ -2639,10 +2581,8 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                 st.caption(f"📊 Confidence: {pullback_data.get('confidence', 'Medium')}")
             
             with col_e2:
-                st.write("**📍 Entry Zones**")
-                st.write(f"🟢 **Optimal:** ${pullback_data['entry_range']['optimal']:.2f}")
-                st.write(f"🟡 **Conservative:** ${pullback_data['entry_range']['conservative']:.2f}")
-                st.write(f"🔴 **Aggressive:** ${pullback_data['entry_range']['aggressive']:.2f}")
+                st.write("**📍 Likely Range**")
+                st.write(f"${pullback_data['entry_range']['aggressive']:.2f} to ${pullback_data['entry_range']['conservative']:.2f}")
             
             with col_e3:
                 st.write("**🛡️ Support Levels**")
@@ -2652,43 +2592,14 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                     st.write(f"3rd Support (Max Pain): ${pullback_data['support_levels']['deep_support']:.2f}")
             
             st.caption(f"💭 Sentiment Context: {pullback_data['sentiment_text']}")
-            
-            st.divider()
-            st.subheader("📋 Action Plan")
-            
-            current_price = pullback_data['current_price']
-            optimal_entry = pullback_data['estimated_entry']
-            conservative_entry = pullback_data['entry_range']['conservative']
-            
-            if current_price <= conservative_entry * 1.02:
-                st.success("🔔 **PRICE APPROACHING ENTRY ZONE!** Consider placing limit orders NOW.")
-                st.info(f"📝 **Recommended Action:** Set limit buy at ${optimal_entry:.2f} (optimal) or market buy if price drops below ${conservative_entry:.2f}")
-            elif current_price <= optimal_entry * 1.05:
-                st.info("⏳ **Price moving toward target entry.** Getting ready to buy.")
-                st.info(f"📝 **Recommended Action:** Set limit order at ${optimal_entry:.2f} and wait for fill")
-            else:
-                st.warning(f"⏰ **Current price ${current_price:.2f} is above optimal entry.**")
-                st.info(f"📝 **Recommended Action:** Wait for pullback to ${optimal_entry:.2f}. Place limit order and be patient.")
-            
-            col_o1, col_o2 = st.columns(2)
-            with col_o1:
-                st.write("**📊 Recommended Option Strategy**")
-                st.write("- Wait for pullback to complete")
-                st.write(f"- Enter when price hits ${optimal_entry:.2f} - ${conservative_entry:.2f}")
-                st.write("- Use 30-45 DTE calls for gamma ramp")
-            with col_o2:
-                st.write("**⚠️ Risk Management**")
-                st.write(f"- Stop loss: Below ${pullback_data['support_levels']['second_support']:.2f}")
-                st.write("- Position size: 50-70% of normal (save dry powder)")
-                st.write("- Add more if price reaches aggressive entry")
-        
+
         st.divider()
         
         st.subheader("📋 Strategy Recommendations")
         _overall_rec = decision.get("recommendation", "")
         _overall_bucket = decision.get("signal_bucket", "WATCH")
         _is_avoid_signal = (_overall_bucket == "SELL") or ("AVOID" in _overall_rec)
-        _is_buy_now = _overall_bucket == "BUY" and decision["entry_status"] == "BUY NOW"
+        _is_buy_now = strategy_summary["money_buy_now"]
         if not _is_buy_now:
             st.warning(
                 f"⛔ **{_overall_rec}: {decision['gate_reason']}.** {entry_text} "
@@ -3050,12 +2961,11 @@ with t_analysis:
                     c1, c2, c3 = st.columns([1.5, 1.5, 2])
                     with c1:
                         if selected_contract['cts'] >= 55 and selected_contract['ev'] > 0:
-                            st.success("✅ STRUCTURAL BUY INSTANCE")
-                            st.markdown("""
-                            <p style='font-size:0.85rem; color:rgba(255,255,255,0.75);line-height:1.3;'>
-                            <b>What this means:</b> The odds are highly in your favor.
-                            </p>
-                            """, unsafe_allow_html=True)
+                            if strategy_summary["money_buy_now"]:
+                                st.success("✅ CONTRACT PASSES THE CHECKS")
+                            else:
+                                st.info(f"ℹ️ Contract passes the checks, but don't buy it. Today's decision: {strategy_summary['action']}")
+                            st.caption("This rates the option contract, not the stock. The Strategy Summary on the Dashboard decides whether to buy.")
                         elif selected_contract['cts'] >= 40 and selected_contract['ev'] > 0:
                             st.warning("⚠️ WEAK EDGE PATTERN")
                         else:
@@ -3431,12 +3341,9 @@ MACRO CONTEXT:
 
             events_context = ""
             if economic_events:
-                events_context = "UPCOMING ECONOMIC EVENTS (Next 10 Days):\n"
+                events_context = "ECONOMIC HEADLINES ALREADY PUBLISHED (news stories, not scheduled events):\n"
                 for event in economic_events[:5]:
-                    days_until = event.get('days_until', 0)
-                    impact = event.get('impact', 'Low')
-                    event_name = event.get('event', 'Unknown')
-                    events_context += f"- {event_name}: {days_until} days away ({impact} impact)\n"
+                    events_context += f"- {event.get('event', 'Unknown')}\n"
 
             if upcoming_earnings:
                 days_until = upcoming_earnings.get('days_until', 0)
@@ -3485,9 +3392,9 @@ Provide a 3-4 sentence insight that:
 1. Acknowledges the macro environment and how it affects this trade
 2. Mentions the sector context and any relevant sector trends
 3. INCORPORATES ANY RECENT STOCK-SPECIFIC NEWS OR CATALYSTS (this is critical!)
-4. INCORPORATES UPCOMING ECONOMIC EVENTS AND HOW THEY MIGHT IMPACT THIS STOCK
+4. Mentions upcoming earnings and any economic headlines that matter for this stock
 5. Explains the key reason for the recommendation
-6. Gives a clear, actionable takeaway
+6. Ends with a takeaway that matches this rule: {strategy_summary['ai_rule']}
 
 Keep it professional, concise, and actionable. Focus on the intersection of macro trends, sector performance, stock catalysts, upcoming events, and this specific stock.
 """
@@ -3561,6 +3468,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
             # Prepare stock metrics for context
             stock_metrics = {
                 "Price": f"${st.session_state.price:.2f}",
+                "TODAY'S DECISION (your answer must not contradict it)": strategy_summary["ai_rule"],
                 "RSI": st.session_state.get('saved_rsi', 'N/A'),
                 "IV/HV Spread": f"{st.session_state.get('iv_hv_spread', 0):.1f}%",
                 "Beta": st.session_state.get('beta', 'N/A'),

@@ -8,7 +8,7 @@ TODAY = date(2026, 12, 28)
 CALM = dict(strict_verdict="✅ BUY", strict_passed=5, weighted_verdict="✅ BUY", weighted_confidence=84.0)
 MIXED = dict(CALM, weighted_verdict="❌ DROP", weighted_confidence=30)
 BUY = dict(
-    signal_bucket="BUY", setup_type="TREND", entry_status="BUY NOW", gate_reason="Good score in an uptrend",
+    signal_bucket="BUY", setup_type="DIP", earnings_days_until=40, entry_status="BUY NOW", gate_reason="Good score in an uptrend",
     entry_zone_low=150.1, entry_zone_high=153.91, stop_loss=140.21, target_price=157.43, alloc_usd=500,
 )
 
@@ -23,10 +23,26 @@ def build(rec, market=CALM, price=152.4, **kwargs):
 
 class SummaryRules(unittest.TestCase):
     def test_buy_shows_the_plan_in_dollars(self):
-        x = build(BUY, saturday=saturday("BUY", setup_type="TREND"))
-        self.assertEqual(x["action"], "BUY NOW · Trend BUY")
+        x = build(BUY, saturday=saturday("BUY", setup_type="DIP"))
+        self.assertEqual(x["action"], "BUY NOW · Dip BUY")
         self.assertEqual((x["plan"]["shares"], round(x["plan"]["loss"]), round(x["plan"]["gain"])), (3, 37, 15))
-        self.assertEqual((x["notes"], x["rows"][2][2]), ([], "Same as today"))
+        self.assertEqual(x["rows"][2][2], "Same as today")
+        self.assertTrue(x["money_buy_now"])
+        self.assertIn("don't prove", x["notes"][0])
+        self.assertIn("risk 8.0% to aim for 3.3%", " ".join(x["notes"]))
+
+    def test_zero_dollars_is_a_practice_trade(self):
+        for status in ("BUY NOW", "WAIT FOR PRICE"):
+            x = build(dict(BUY, setup_type="TREND", alloc_usd=0.0, entry_status=status))
+            self.assertEqual(x["action"], "PRACTICE ONLY · Trend BUY")
+            self.assertFalse(x["money_buy_now"])
+            self.assertIn("don't put money in", x["next_step"])
+            self.assertIn("Don't suggest investing money", x["ai_rule"])
+            self.assertEqual((x["plan"]["spend"], x["plan"]["loss"]), (0, 0))
+
+    def test_earnings_warnings(self):
+        self.assertIn("in 3 days", " ".join(build(dict(BUY, earnings_days_until=3))["notes"]))
+        self.assertIn("No earnings date", " ".join(build(dict(BUY, earnings_days_until=None))["notes"]))
 
     def test_market_verdicts_never_create_a_buy(self):
         for bucket in ("WATCH", "ALMOST", "SELL"):
@@ -37,7 +53,7 @@ class SummaryRules(unittest.TestCase):
     def test_market_verdicts_never_cancel_a_buy(self):
         x = build(BUY, MIXED)
         self.assertTrue(x["action"].startswith("BUY NOW"))
-        self.assertEqual(len(x["notes"]), 1)
+        self.assertIn("not fully supportive", " ".join(x["notes"]))
 
     def test_saturday_buy_that_no_longer_holds(self):
         x = build(dict(signal_bucket="ALMOST"), saturday=saturday("BUY"))
@@ -52,12 +68,13 @@ class SummaryRules(unittest.TestCase):
         self.assertEqual((x["notes"], x["rows"][2][2]), ([], "Too old to compare"))
 
     def test_missing_data_is_never_a_buy(self):
-        for x in (build(BUY, missing=["price history"]), build(BUY, price=None), build(dict(BUY, stop_loss=None))):
+        for x in (build(BUY, missing=["price history"]), build(BUY, price=None), build(BUY, price=float("nan")),
+                  build(dict(BUY, target_price=float("nan"))), build(dict(BUY, stop_loss=None))):
             self.assertTrue(x["action"].startswith("NOT ENOUGH DATA"))
             self.assertIsNone(x["plan"])
 
     def test_missing_option_prices_add_a_caution(self):
-        self.assertIn("Option prices", build(BUY, options_loaded=False)["notes"][0])
+        self.assertIn("Option prices", " ".join(build(BUY, options_loaded=False)["notes"]))
 
     def test_wait_for_price(self):
         x = build(dict(BUY, entry_status="WAIT FOR PRICE"), price=160)
