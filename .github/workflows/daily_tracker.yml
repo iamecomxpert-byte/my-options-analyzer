@@ -2,10 +2,15 @@ name: Daily Options & Entry Tracker
 
 on:
   schedule:
-    # 10:00 AM ET (15:00 UTC) Mon-Fri during standard time
-    # Note: shifts to 11:00 AM ET during daylight saving time
-    - cron: '0 15 * * 1-5'
+    # 10:17 AM ET (15:17 UTC) Mon-Fri during standard time
+    # Note: shifts to 11:17 AM ET during daylight saving time
+    # Not on the hour, because GitHub can delay or skip runs at busy times
+    - cron: '17 15 * * 1-5'
   workflow_dispatch: # Allows manual test runs from the Actions tab
+
+permissions:
+  contents: read
+  actions: write # only for the last step, which keeps the schedules on
 
 jobs:
   run-tracker:
@@ -31,3 +36,21 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python daily_tracker.py
+
+      # GitHub switches off schedules in a public repository after 60 days without
+      # changes. Switching them on again restarts that count. A schedule you have
+      # switched off yourself is left off.
+      - name: Keep both email schedules on
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in daily_tracker.yml saturday-signals.yml; do
+            workflow="repos/$GITHUB_REPOSITORY/actions/workflows/$file"
+            state=$(gh api "$workflow" --jq .state)
+            echo "$file: $state"
+            if [ "$state" = "active" ] || [ "$state" = "disabled_inactivity" ]; then
+              gh api -X PUT "$workflow/enable"
+            fi
+          done
