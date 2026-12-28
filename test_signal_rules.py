@@ -5,6 +5,7 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
+from gspread.utils import a1_to_rowcol
 
 import analysis_engine as ae
 import daily_tracker
@@ -191,8 +192,9 @@ class FakeSheet:
     def get_all_values(self):
         return self.rows
 
-    def update_cell(self, *args):
-        self.updates.append(args)
+    def batch_update(self, changes, value_input_option=None):
+        for change in changes:
+            self.updates.append((*a1_to_rowcol(change["range"]), change["values"][0][0]))
 
 
 PRICES = pd.DataFrame({"Close": [50.0, 50.0]})

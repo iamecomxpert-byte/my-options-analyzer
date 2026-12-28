@@ -243,10 +243,14 @@ def main():
         print(f"Could not check the time limit: {type(exc).__name__}")
         watchlist_summary.append("The time limit on open trades could not be checked today.")
 
-    # Batch-write updates back to Watchlist
-    for row_num, col_name, value in updates:
-        if col_name in col:
-            sheet.update_cell(row_num, col[col_name] + 1, value)
+    # Write updates back to Watchlist in one request, because Google allows only about
+    # 60 separate changes a minute
+    cells = [(row_num, col[name], value) for row_num, name, value in updates if name in col]
+    try:
+        trade_log._write_cells(sheet, cells)
+    except Exception as exc:  # must not stop the email, which carries the exit alerts
+        print(f"Could not update the Watchlist: {type(exc).__name__}")
+        watchlist_summary.append("The Watchlist tab could not be updated today.")
 
     # Record new BUYs next to the Saturday ones. A problem here must not stop
     # the email, because it also carries the exit alerts.
