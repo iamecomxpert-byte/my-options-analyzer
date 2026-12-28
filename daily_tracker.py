@@ -11,6 +11,7 @@ import yfinance as yf
 from google.oauth2.service_account import Credentials
 
 import analysis_engine as ae
+import trade_log
 from analysis_engine import AnalyzerConfig, combine_two_keys, evaluate_two_key_decision
 
 
@@ -108,6 +109,7 @@ def main():
     rec_fn = getattr(ae, "get_trading_recommendation", None)
 
     new_buys = []
+    buy_signals = []
     exit_alerts = []
     watchlist_summary = []
     updates = []
@@ -217,6 +219,20 @@ def main():
                     f"{ticker}: {rec_text} | Spot: {spot_str} | "
                     f"Entry: {entry_low}-{entry_high} | Stop: {stop_loss} | Target: {target}"
                 )
+                buy_signals.append({
+                    "Run_Date": today_str,
+                    "Ticker": ticker,
+                    "Signal": signal_label,
+                    "Alloc_USD": gated.get("final_alloc", rec.get("alloc_usd", "")),
+                    "Spot": live_price if live_price is not None else payload.get("price", ""),
+                    "Entry_Low": entry_low,
+                    "Entry_High": entry_high,
+                    "Stop_Loss": stop_loss,
+                    "Target_Price": target,
+                    "Gate_Status": payload.get("gate_status") or "PASS",
+                    "Reason": gate_reason,
+                    "Setup_Type": rec.get("setup_type", ""),
+                })
                 updates.append((r_idx, "Status", "ALERTED_BUY"))
                 updates.append((r_idx, "Last_Alert_Date", today_str))
         else:
@@ -230,6 +246,17 @@ def main():
     for row_num, col_name, value in updates:
         if col_name in col:
             sheet.update_cell(row_num, col[col_name] + 1, value)
+
+    # Record new BUYs next to the Saturday ones. A problem here must not stop
+    # the email, because it also carries the exit alerts.
+    if buy_signals:
+        try:
+            trade_log.record_signals(sheet.spreadsheet, buy_signals, "Daily")
+        except Exception as exc:
+            print(f"Could not record BUYs in the sheet: {exc}")
+            watchlist_summary.append(
+                "Today's BUYs could not be recorded in the Saturday_Signals tab. See the job log."
+            )
 
     # Build & send Daily Summary email
     subject = f"Daily Options Tracker Summary ({today_str})"
