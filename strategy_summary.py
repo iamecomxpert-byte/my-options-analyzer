@@ -10,6 +10,8 @@ import json
 from datetime import date, datetime
 from html import escape
 
+from trade_log import SIGNALS_TAB, to_date
+
 COLORS = {
     "green": ("#28a745", "rgba(40, 167, 69, 0.12)"),
     "orange": ("#ff9800", "rgba(255, 152, 0, 0.12)"),
@@ -63,7 +65,8 @@ def describe_saturday(saturday: dict | None, today_bucket: str, today: date) -> 
 
 
 def build_summary(rec: dict, price, market: dict, saturday: dict | None = None,
-                  missing: list[str] | None = None, today: date | None = None) -> dict:
+                  missing: list[str] | None = None,
+                  options_loaded: bool = True, today: date | None = None) -> dict:
     """Combine every signal into one action. `missing` lists important data that could not be loaded."""
     today = today or datetime.now().date()
     rec = rec or {}
@@ -118,6 +121,9 @@ def build_summary(rec: dict, price, market: dict, saturday: dict | None = None,
         action, color, decision_text = "WAIT · No trade today", "orange", "WAIT"
         next_step = "nothing today."
 
+    if not options_loaded and not missing:
+        notes.append("Option prices could not be loaded, so the score may be less reliable today.")
+
     sat_says, sat_use, sat_usable = describe_saturday(saturday, bucket, today)
     if bucket == "NO_DATA" and sat_usable:
         sat_use = "Can't compare today"
@@ -136,7 +142,7 @@ def build_summary(rec: dict, price, market: dict, saturday: dict | None = None,
 
 
 def parse_saturday_rows(values: list[list[str]], ticker: str) -> dict:
-    """Find the newest saved row for a ticker, using column names so extra columns don't matter."""
+    """Find the newest saved Saturday row for a ticker, using column names so extra columns don't matter."""
     if not values:
         return {"status": "none"}
     col = {str(h).strip(): i for i, h in enumerate(values[0])}
@@ -151,9 +157,11 @@ def parse_saturday_rows(values: list[list[str]], ticker: str) -> dict:
     for row in values[1:]:
         if cell(row, "Ticker").upper() != ticker.strip().upper():
             continue
-        try:
-            run_date = date.fromisoformat(cell(row, "Run_Date")[:10])
-        except ValueError:
+        # The daily tracker writes to the same tab. Older Saturday rows have no Source.
+        if cell(row, "Source").upper() not in ("", "SATURDAY"):
+            continue
+        run_date = to_date(cell(row, "Run_Date"))
+        if run_date is None:
             continue
         bucket = cell(row, "Signal").split("|")[0].strip().upper()
         if bucket not in BUCKET_NAMES:
@@ -176,7 +184,7 @@ def read_saturday_values(credentials_json, spreadsheet_id: str) -> list[list[str
     )
     client = gspread.authorize(creds)
     client.set_timeout(15)
-    return client.open_by_key(spreadsheet_id).worksheet("Saturday_Signals").get_all_values()
+    return client.open_by_key(spreadsheet_id).worksheet(SIGNALS_TAB).get_all_values()
 
 
 def render_summary(st, summary: dict) -> None:

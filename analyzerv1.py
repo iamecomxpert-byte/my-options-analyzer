@@ -14,6 +14,7 @@ warnings.filterwarnings('ignore')
 # --- PAGE CONFIG MUST BE FIRST ---
 st.set_page_config(page_title="Analyst Pro Options Suite v7", layout="wide")
 
+from strategy_summary import build_summary, parse_saturday_rows, read_saturday_values, render_summary
 from analysis_engine import (
     AnalyzerConfig,
     evaluate_ticker,
@@ -61,6 +62,27 @@ def load_final_decision(ticker, cfg, sentiment_data):
     except Exception as exc:
         st.warning(f"Could not load the final decision for {ticker}: {str(exc)[:100]}")
         return None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_cached_saturday_values(spreadsheet_id, _credentials):
+    """Read the Saturday_Signals tab, kept for 10 minutes. This never writes to the sheet."""
+    return read_saturday_values(_credentials, spreadsheet_id)
+
+
+def load_saturday_signal(ticker):
+    """Return the newest saved Saturday signal for the ticker, or why there isn't one."""
+    try:
+        credentials = st.secrets.get("GCP_SERVICE_ACCOUNT_JSON")
+        spreadsheet_id = st.secrets.get("SHEETS_SPREADSHEET_ID")
+    except Exception:
+        credentials = spreadsheet_id = None
+    if not credentials or not spreadsheet_id:
+        return {"status": "not_connected"}
+    try:
+        return parse_saturday_rows(get_cached_saturday_values(spreadsheet_id, credentials), ticker)
+    except Exception:
+        return {"status": "error"}
 
 
 # --- SIMPLE CACHE FOR AI RESPONSES ---
@@ -1931,6 +1953,13 @@ with t_dashboard:
     if st.session_state.price and st.session_state.expiries:
         S = st.session_state.price
         st.header(f"📊 Trading Dashboard - {st.session_state.stock_name} ({st.session_state.current_ticker})")
+
+        # Reserve the top of the page. It is filled in further down, once the final decision is known.
+        summary_area = st.container()
+        with summary_area:
+            summary_placeholder = st.empty()
+            summary_placeholder.info("⏳ Working out today's strategy...")
+        st.divider()
         
         col_p, col_t = st.columns(2)
         col_p.metric("Current Underlying Price", f"${S:.2f}")
@@ -2122,16 +2151,7 @@ with t_dashboard:
             st.caption(f"Confidence: {strict_confidence:.0f}%")
         with col_v2:
             st.metric("WEIGHTED (PhD Model)", weighted_verdict, delta=f"{weighted_confidence:.0f}% confidence")
-        if (
-            ("BUY" in str(strict_verdict) or "BUY" in str(weighted_verdict))
-            and "decision" in locals()
-            and decision.get("signal_bucket") == "SELL"
-        ):
-            st.info(
-                "ℹ️ **Veto Active:** Momentum/vol verdicts are BUY, but the gated Decision Engine "
-                "returned **🔴 AVOID** (check EMA separation, PCR, and net score below)."
-            )
-            st.caption(f"Factors: VIX 20%, RSI 15%, IV/HV 20%, Sentiment 20%, Skew 15%, Beta 10%")
+        st.caption(f"Factors: VIX 20%, RSI 15%, IV/HV 20%, Sentiment 20%, Skew 15%, Beta 10%")
 
 
 
@@ -2291,6 +2311,25 @@ with t_dashboard:
         # --- Final decision: the same one the daily tracker and Saturday email use ---
         st.session_state['ema_status'] = ema_status
         evaluation = load_final_decision(st.session_state.current_ticker, cfg, sentiment_data)
+
+        # --- Fill in the strategy summary at the top of the page ---
+        strategy_summary = build_summary(
+            rec=evaluation["rec"] if evaluation else {},
+            price=evaluation["payload"]["price"] if evaluation else S,
+            market={
+                "strict_verdict": strict_verdict,
+                "strict_passed": strict_passed,
+                "weighted_verdict": weighted_verdict,
+                "weighted_confidence": weighted_confidence,
+            },
+            saturday=load_saturday_signal(st.session_state.current_ticker),
+            missing=[] if evaluation else ["price history"],
+            options_loaded=_opt_metrics.get("atm_iv") is not None,
+        )
+        summary_placeholder.empty()
+        with summary_area:
+            render_summary(st, strategy_summary)
+
         if evaluation is None:
             st.error("The final decision is unavailable because price data could not be loaded. Please try again.")
             st.stop()
