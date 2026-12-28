@@ -6,13 +6,11 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 import gspread
-import pandas as pd
 import yfinance as yf
 from google.oauth2.service_account import Credentials
 
-import analysis_engine as ae
 import trade_log
-from analysis_engine import AnalyzerConfig, combine_two_keys, evaluate_two_key_decision
+from analysis_engine import AnalyzerConfig, evaluate_ticker, fetch_market_context, select_daily_list
 
 
 # ---------- Google Sheets Helpers ----------
@@ -37,16 +35,15 @@ def parse_float(val):
         return None
 
 
-def infer_ema_status(payload: dict, rec: dict) -> str:
-    ema_status = str(payload.get("ema_status") or rec.get("ema_status") or "").strip()
-    if ema_status:
-        return ema_status
-    factors = rec.get("factor_details") or []
-    for item in factors:
-        text = str(item)
-        if "8/20 EMA" in text and "BEAR" in text.upper():
-            return "Bearish"
-    return ""
+def describe_buy(ticker: str, rec: dict, live_price: float | None, alloc_usd: float) -> str:
+    spot = f"${live_price:.2f}" if live_price is not None else "N/A"
+    zone = f"{rec['entry_zone_low']}-{rec['entry_zone_high']}"
+    action = "BUY NOW" if rec["entry_status"] == "BUY NOW" else f"WAIT for {zone}"
+    size = f"${alloc_usd:.0f}" if alloc_usd > 0 else "$0 (outside today's shortlist)"
+    return (
+        f"{ticker}: {rec['recommendation']} | {action} | {size} | Spot: {spot} | "
+        f"Entry: {zone} | Stop: {rec['stop_loss']} | Target: {rec['target_price']} | {rec['gate_reason']}"
+    )
 
 
 # ---------- Email Helper ----------
@@ -84,19 +81,7 @@ def main():
     today_str = datetime.utcnow().strftime("%Y-%m-%d")
 
     # Shared market context (fetched once per run)
-    spy_hist = yf.Ticker("SPY").history(period="1y")
-    spy_returns = (
-        spy_hist["Close"].pct_change().dropna()
-        if (spy_hist is not None and not spy_hist.empty and "Close" in spy_hist)
-        else pd.Series(dtype=float)
-    )
-
-    vix_hist = yf.Ticker("^VIX").history(period="5d")
-    vix = (
-        float(vix_hist["Close"].dropna().iloc[-1])
-        if (vix_hist is not None and not vix_hist.empty and "Close" in vix_hist)
-        else 18.0
-    )
+    spy_returns, vix = fetch_market_context()
 
     # Match your analyzer config
     cfg = AnalyzerConfig(
@@ -106,11 +91,10 @@ def main():
         proxy_mode=True,
         require_exit_alarms=True,
     )
-    rec_fn = getattr(ae, "get_trading_recommendation", None)
 
-    new_buys = []
-    buy_signals = []
+    evaluations = []
     exit_alerts = []
+    almost_ready = []
     watchlist_summary = []
     updates = []
 
@@ -123,7 +107,6 @@ def main():
         status = (cell(row, "Status") or "WATCH").upper()
         active_stop = parse_float(cell(row, "Active_Stop"))
         active_target = parse_float(cell(row, "Active_Target"))
-        last_alert_date = cell(row, "Last_Alert_Date")
 
         try:
             t_hist = yf.Ticker(ticker).history(period="5d")
@@ -158,89 +141,65 @@ def main():
                     )
             continue
 
-        # --- Case 2: WATCH / ALERTED_BUY -> run unified two-key decision engine ---
-        if hasattr(ae, "evaluate_two_key_decision"):
-            eval_res = evaluate_two_key_decision(ticker, cfg, spy_returns, vix)
-        elif rec_fn is not None and hasattr(ae, "analyze_ticker"):
-            fallback_res = ae.analyze_ticker(ticker, cfg, rec_fn, spy_returns, vix)
-            if fallback_res:
-                p, r = fallback_res
-                sat_b = str(r.get("signal_bucket", "WATCH")).upper()
-                sat_r = str(r.get("recommendation", "🟡 WATCH"))
-                sat_a = float(r.get("alloc_usd", 0.0) or 0.0)
-                g_status = str(p.get("gate_status") or "PASS")
-                gated_fb = combine_two_keys(
-                    sat_bucket=sat_b,
-                    sat_rec=sat_r,
-                    sat_alloc=sat_a,
-                    gate_status=g_status,
-                    ui_rec="🟡 WAIT (NO LIVE KEY)",
-                    ui_bucket="WATCH",
-                    ema_status=infer_ema_status(p, r),
-                    sentiment_score=p.get("sentiment_score"),
-                    ui_alloc=0.0,
-                    allow_conflict_half_size=False,
-                )
-                merged = dict(r)
-                merged["recommendation"] = gated_fb["final_rec"]
-                merged["signal_bucket"] = gated_fb["final_bucket"]
-                merged["alloc_usd"] = gated_fb["final_alloc"]
-                merged["gate_reason"] = gated_fb["reason"]
-                eval_res = {"payload": p, "rec": merged, "gated": gated_fb}
-            else:
-                eval_res = None
-        else:
-            eval_res = None
+        # --- Case 2: not in a position -> get the final decision ---
+        try:
+            evaluation = evaluate_ticker(ticker, cfg, spy_returns, vix)
+        except Exception as exc:  # one bad ticker must not stop the exit alerts and email
+            print(f"Evaluation error on watchlist row {r_idx}: {type(exc).__name__}")
+            evaluation = None
 
-        if not eval_res:
+        if not evaluation:
             watchlist_summary.append(f"{ticker} [{status}] — No signal data")
             continue
 
-        payload = eval_res["payload"]
-        rec = eval_res["rec"]
-        gated = eval_res["gated"]
+        rec = evaluation["rec"]
+        updates.append((r_idx, "Last_Signal", f"{rec['signal_bucket']} | {rec['recommendation']}"))
 
-        rec_text = str(gated.get("final_rec") or rec.get("recommendation", "WAIT"))
-        bucket = str(gated.get("final_bucket") or rec.get("signal_bucket", "WATCH")).upper()
-        gate_reason = str(gated.get("reason", ""))
-
-        entry_low = rec.get("entry_zone_low", "")
-        entry_high = rec.get("entry_zone_high", "")
-        stop_loss = rec.get("stop_loss", "")
-        target = rec.get("target_price", "")
-
-        signal_label = f"{bucket} | {rec_text}"
-        updates.append((r_idx, "Last_Signal", signal_label))
-
-        if bucket == "BUY":
-            if status != "ALERTED_BUY" or last_alert_date != today_str:
-                spot_str = f"${live_price:.2f}" if live_price is not None else "N/A"
-                new_buys.append(
-                    f"{ticker}: {rec_text} | Spot: {spot_str} | "
-                    f"Entry: {entry_low}-{entry_high} | Stop: {stop_loss} | Target: {target}"
-                )
-                buy_signals.append({
-                    "Run_Date": today_str,
-                    "Ticker": ticker,
-                    "Signal": signal_label,
-                    "Alloc_USD": gated.get("final_alloc", rec.get("alloc_usd", "")),
-                    "Spot": live_price if live_price is not None else payload.get("price", ""),
-                    "Entry_Low": entry_low,
-                    "Entry_High": entry_high,
-                    "Stop_Loss": stop_loss,
-                    "Target_Price": target,
-                    "Gate_Status": payload.get("gate_status") or "PASS",
-                    "Reason": gate_reason,
-                    "Setup_Type": rec.get("setup_type", ""),
-                })
-                updates.append((r_idx, "Status", "ALERTED_BUY"))
-                updates.append((r_idx, "Last_Alert_Date", today_str))
-        else:
-            if status == "ALERTED_BUY":
-                updates.append((r_idx, "Status", "WATCH"))
-            watchlist_summary.append(
-                f"{ticker} [{bucket}] — {rec_text} ({gate_reason}) | Entry ref: {entry_low}-{entry_high} | Stop: {stop_loss}"
+        if rec["signal_bucket"] == "BUY":
+            evaluations.append(
+                {
+                    "ticker": ticker, "rec": rec, "payload": evaluation["payload"],
+                    "row": r_idx, "status": status, "live_price": live_price,
+                }
             )
+            continue
+
+        if status == "ALERTED_BUY":
+            updates.append((r_idx, "Status", "WATCH"))
+        line = f"{ticker} — {rec['recommendation']} ({rec['gate_reason']})"
+        if rec["signal_bucket"] == "ALMOST":
+            almost_ready.append(line)
+        else:
+            watchlist_summary.append(line)
+
+    # Rank the BUYs and keep the best few that fit the budget
+    shortlist, also_qualified = select_daily_list(evaluations, cfg)
+    new_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], e["alloc_usd"]) for e in shortlist]
+    other_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], 0.0) for e in also_qualified]
+    for e in shortlist:
+        updates.append((e["row"], "Status", "ALERTED_BUY"))
+        updates.append((e["row"], "Last_Alert_Date", today_str))
+    for e in also_qualified:
+        if e["status"] == "ALERTED_BUY":
+            updates.append((e["row"], "Status", "WATCH"))
+
+    buy_signals = [
+        {
+            "Run_Date": today_str,
+            "Ticker": e["ticker"],
+            "Signal": f"{e['rec']['signal_bucket']} | {e['rec']['recommendation']}",
+            "Alloc_USD": e["alloc_usd"],
+            "Spot": e["live_price"] if e["live_price"] is not None else e["payload"]["price"],
+            "Entry_Low": e["rec"]["entry_zone_low"],
+            "Entry_High": e["rec"]["entry_zone_high"],
+            "Stop_Loss": e["rec"]["stop_loss"],
+            "Target_Price": e["rec"]["target_price"],
+            "Gate_Status": e["payload"]["gate_status"],
+            "Reason": f"{e['rec']['entry_status']} | {e['rec']['gate_reason']}",
+            "Setup_Type": e["rec"].get("setup_type", ""),
+        }
+        for e in shortlist + also_qualified
+    ]
 
     # Batch-write updates back to Watchlist
     for row_num, col_name, value in updates:
@@ -273,8 +232,12 @@ def main():
     <p><b>VIX:</b> {vix:.1f}</p>
     <h3>🚨 Exit Alerts (Stop Loss / Target Hit)</h3>
     <ul>{fmt_list(exit_alerts, "No exit triggers hit today.")}</ul>
-    <h3>🟢 New BUY Signals</h3>
-    <ul>{fmt_list(new_buys, "No new BUY signals today.")}</ul>
+    <h3>🟢 Today's BUY List (best {cfg.max_positions_per_week}, up to ${cfg.weekly_budget:.0f})</h3>
+    <ul>{fmt_list(new_buys, "No BUY signals today.")}</ul>
+    <h3>🟢 Also Qualified</h3>
+    <ul>{fmt_list(other_buys, "None.")}</ul>
+    <h3>🟡 Almost Ready</h3>
+    <ul>{fmt_list(almost_ready, "None.")}</ul>
     <h3>🟡 Watchlist &amp; Active Positions</h3>
     <ul>{fmt_list(watchlist_summary, "No other active tickers.")}</ul>
     <p><i>Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position.</i></p>
@@ -283,7 +246,9 @@ def main():
     text_body = (
         f"Daily Options & Entry Tracker ({today_str}) | VIX: {vix:.1f}\n\n"
         f"EXIT ALERTS:\n" + ("\n".join(exit_alerts) or "None") + "\n\n"
-        f"NEW BUY SIGNALS:\n" + ("\n".join(new_buys) or "None") + "\n\n"
+        f"TODAY'S BUY LIST:\n" + ("\n".join(new_buys) or "None") + "\n\n"
+        f"ALSO QUALIFIED:\n" + ("\n".join(other_buys) or "None") + "\n\n"
+        f"ALMOST READY:\n" + ("\n".join(almost_ready) or "None") + "\n\n"
         f"WATCHLIST:\n" + ("\n".join(watchlist_summary) or "None") + "\n\n"
         f"Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position."
     )
