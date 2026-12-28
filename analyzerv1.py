@@ -14,181 +14,53 @@ warnings.filterwarnings('ignore')
 # --- PAGE CONFIG MUST BE FIRST ---
 st.set_page_config(page_title="Analyst Pro Options Suite v7", layout="wide")
 
-def _fallback_combine_two_keys(
-    sat_bucket: str,
-    sat_rec: str,
-    sat_alloc: float,
-    gate_status: str,
-    ui_rec: str,
-    ui_bucket: str,
-    ema_status: str = "",
-    sentiment_score: float | None = None,
-    ui_alloc: float | None = None,
-    allow_conflict_half_size: bool = False,
-) -> dict:
-    sat_b = (sat_bucket or "WATCH").upper()
-    ui_b = (ui_bucket or "WATCH").upper()
-    gate = (gate_status or "PASS").upper()
-    ema_bearish = "BEAR" in (ema_status or "").upper()
-    sent_veto = sentiment_score is not None and sentiment_score <= -0.5
-
-    if gate == "FAIL" or sat_b == "WATCH":
-        return {
-            "final_rec": sat_rec or "🟡 WATCH (BELOW 200SMA)",
-            "final_bucket": "WATCH",
-            "final_alloc": 0.0,
-            "reason": f"Saturday gate ({gate})",
-        }
-    if gate == "WAIT_FOR_CONFIRMATION":
-        return {
-            "final_rec": "🟡 WAIT FOR CONFIRMATION",
-            "final_bucket": "WATCH",
-            "final_alloc": 0.0,
-            "reason": "Extended near highs without volume confirmation",
-        }
-    if sat_b == "SELL" or "AVOID" in (sat_rec or "").upper():
-        return {
-            "final_rec": "🔴 AVOID",
-            "final_bucket": "SELL",
-            "final_alloc": 0.0,
-            "reason": "Saturday AVOID",
-        }
-    if ui_b == "SELL" or "AVOID" in (ui_rec or "").upper():
-        return {
-            "final_rec": "🔴 AVOID (LIVE VETO)",
-            "final_bucket": "SELL",
-            "final_alloc": 0.0,
-            "reason": "Dashboard AVOID veto",
-        }
-    has_conflict = (ui_b != "BUY") or ema_bearish or sent_veto
-    if has_conflict:
-        alloc = round(float(sat_alloc or 0.0) * 0.5, 2) if allow_conflict_half_size else 0.0
-        reasons = []
-        if ui_b != "BUY":
-            reasons.append(f"UI={ui_b}")
-        if ema_bearish:
-            reasons.append("8/20 EMA bearish")
-        if sent_veto:
-            reasons.append(f"sentiment={sentiment_score:.2f}")
-        return {
-            "final_rec": "🟡 WAIT (CONFLICT)",
-            "final_bucket": "WATCH",
-            "final_alloc": alloc,
-            "reason": ", ".join(reasons) if reasons else "Conflict",
-        }
-    caps = [a for a in (sat_alloc, ui_alloc) if a is not None and a >= 0]
-    final_alloc = round(min(caps), 2) if caps else 0.0
-    if gate == "BELOW_200SMA":
-        final_alloc = round(final_alloc * 0.5, 2)
-        return {
-            "final_rec": "🟢 BUY (0.5x 200SMA)",
-            "final_bucket": "BUY",
-            "final_alloc": final_alloc,
-            "reason": "Aligned (200SMA 0.5x starter)",
-        }
-    return {
-        "final_rec": "🟢 BUY",
-        "final_bucket": "BUY",
-        "final_alloc": final_alloc,
-        "reason": "Aligned (Saturday + Live)",
-    }
+from analysis_engine import (
+    AnalyzerConfig,
+    evaluate_ticker,
+    fetch_market_context,
+    fetch_options_metrics as _ae_fetch_options_metrics,
+    resolve_run_mode,
+)
 
 
-try:
-    from analysis_engine import AnalyzerConfig, resolve_run_mode
-    try:
-        from analysis_engine import combine_two_keys as _ae_combine_two_keys
-        combine_two_keys = _ae_combine_two_keys
-    except ImportError:
-        combine_two_keys = _fallback_combine_two_keys
-except ImportError:
-    combine_two_keys = _fallback_combine_two_keys
-    try:
-        from analysis_engine import AnalyzerConfig, resolve_run_mode
-    except ImportError:
-        @dataclass
-        class AnalyzerConfig:
-            enable_bounce_buy: bool = False
-            bounce_rsi_max: float = 35.0
-            bounce_bb_max: float = 35.0
-            bounce_alt_rsi_max: float = 38.0
-            bounce_alt_bb_max: float = 25.0
-            bounce_target_mult: float = 0.75
-            bounce_size_mult: float = 0.50
-            weekly_budget: float = 1000.0
-            max_positions_per_week: int = 2
-            proxy_mode: bool = True
-            require_exit_alarms: bool = True
-
-        def resolve_run_mode(*args, **kwargs):
-            return True, "PROXY_MODE"
+@st.cache_data(ttl=300, show_spinner=False)
+def get_cached_market_context():
+    return fetch_market_context()
 
 
-def apply_two_key_gate_alignment(
-    decision: dict,
-    decision_data: dict,
-    cfg: AnalyzerConfig,
-    gate_status: str,
-    ema_status: str,
-    sentiment_data: dict | None,
-    sentiment_score: float | None,
-    spot_price: float | None,
-) -> dict:
-    """Align dashboard/AI recommendations with the shared two-key gate."""
-    aligned = dict(decision or {})
-    ui_rec = str(aligned.get("recommendation", "🟡 WAIT"))
-    ui_bucket = str(
-        aligned.get("signal_bucket")
-        or (
-            "BUY"
-            if "BUY" in ui_rec.upper()
-            else ("SELL" if "AVOID" in ui_rec.upper() or "SELL" in ui_rec.upper() else "WATCH")
-        )
-    ).upper()
-
-    sat_bucket = str(decision_data.get("sat_bucket") or aligned.get("sat_bucket") or ui_bucket).upper()
-    sat_rec = str(decision_data.get("sat_rec") or aligned.get("sat_rec") or ui_rec)
-    sat_alloc = float(decision_data.get("sat_alloc", aligned.get("alloc_usd", 0.0)) or 0.0)
-    ui_alloc = float(aligned.get("alloc_usd", 0.0) or 0.0)
-
-    sent_val = float(sentiment_score) if (sentiment_data is not None and sentiment_score is not None) else None
-
-    combine_fn = combine_two_keys or _fallback_combine_two_keys
-    gated = combine_fn(
-        sat_bucket=sat_bucket,
-        sat_rec=sat_rec,
-        sat_alloc=sat_alloc,
-        gate_status=gate_status,
-        ui_rec=ui_rec,
-        ui_bucket=ui_bucket,
-        ema_status=ema_status,
-        sentiment_score=sent_val,
-        ui_alloc=ui_alloc,
-        allow_conflict_half_size=False,
+@st.cache_data(ttl=300, show_spinner=False)
+def get_final_decision(ticker, weekly_budget, max_positions, enable_bounce, bounce_target_mult,
+                       bounce_size_mult, proxy_mode, sentiment_score):
+    """The same final decision the daily tracker and Saturday email use, kept for 5 minutes."""
+    spy_returns, vix = get_cached_market_context()
+    return evaluate_ticker(
+        ticker,
+        AnalyzerConfig(
+            enable_bounce_buy=enable_bounce,
+            bounce_target_mult=bounce_target_mult,
+            bounce_size_mult=bounce_size_mult,
+            weekly_budget=weekly_budget,
+            max_positions_per_week=max_positions,
+            proxy_mode=proxy_mode,
+        ),
+        spy_returns,
+        vix,
+        sentiment_data={"sentiment_score": sentiment_score} if sentiment_score is not None else None,
     )
 
-    final_bucket = str(gated.get("final_bucket", "WATCH")).upper()
-    final_rec = str(gated.get("final_rec", ui_rec))
-    final_alloc = float(gated.get("final_alloc", 0.0) or 0.0)
 
-    aligned["recommendation"] = final_rec
-    aligned["signal_bucket"] = final_bucket
-    aligned["gate_status"] = gate_status
-    aligned["gate_reason"] = gated.get("reason", "")
-    aligned["two_key_gate"] = gated
-    aligned["proxy_mode"] = bool(getattr(cfg, "proxy_mode", True))
-    aligned["run_mode"] = "PROXY_MODE" if aligned["proxy_mode"] else "LIVE_CATALYSTS"
-
-    if final_bucket != "BUY":
-        aligned["alloc_usd"] = 0.0
-        aligned["est_shares"] = 0
-        aligned["rec_color"] = "red" if final_bucket == "SELL" else "orange"
-    else:
-        aligned["alloc_usd"] = final_alloc
-        aligned["est_shares"] = int(final_alloc // spot_price) if (spot_price and spot_price > 0) else 0
-        aligned["rec_color"] = "green"
-
-    return aligned
+def load_final_decision(ticker, cfg, sentiment_data):
+    """Return {"payload", "rec"} for the ticker, or None when its data can't be loaded."""
+    score = sentiment_data.get("sentiment_score") if sentiment_data else None
+    try:
+        return get_final_decision(
+            ticker, cfg.weekly_budget, cfg.max_positions_per_week, cfg.enable_bounce_buy,
+            cfg.bounce_target_mult, cfg.bounce_size_mult, cfg.proxy_mode,
+            float(score) if score is not None else None,
+        )
+    except Exception as exc:
+        st.warning(f"Could not load the final decision for {ticker}: {str(exc)[:100]}")
+        return None
 
 
 # --- SIMPLE CACHE FOR AI RESPONSES ---
@@ -2018,24 +1890,6 @@ if fetch_btn:
     st.rerun()
 
 # ========================
-# TRADING RECOMMENDATION ENGINE (SHARED)
-# ========================
-import os as _os, sys as _sys
-_APP_DIR = _os.path.dirname(_os.path.abspath(__file__))
-if _APP_DIR not in _sys.path:
-    _sys.path.insert(0, _APP_DIR)
-
-try:
-    from analysis_engine import get_trading_recommendation, resolve_run_mode
-except Exception as _ae_err:
-    def get_trading_recommendation(data, cfg: AnalyzerConfig = AnalyzerConfig()):
-        raise RuntimeError(
-            f"analysis_engine.get_trading_recommendation failed to import ({_ae_err}). "
-            f"Ensure analysis_engine.py is committed at repo root alongside analyzerv1.py."
-        ) from _ae_err
-
-
-# ========================
 # MAIN CONTENT - REORDERED TABS (Step 6)
 # ========================
 t_dashboard, t_analysis, t_quant, t_tech, t_ai, t_edu = st.tabs([
@@ -2117,7 +1971,6 @@ with t_dashboard:
         
         # --- Unified PCR & IV/HV spread from analysis_engine ---
         try:
-            from analysis_engine import fetch_options_metrics as _ae_fetch_options_metrics
             _opt_metrics = _ae_fetch_options_metrics(
                 st.session_state.current_ticker,
                 S,
@@ -2435,86 +2288,16 @@ with t_dashboard:
                 days_exp_atm = max((pd.to_datetime(current_expiry).date() - datetime.now().date()).days, 1)
                 atm_delta, _, _, _ = calculate_greeks(S, float(atm_strike), days_exp_atm / 365.0, 0.05, atm_iv)
         
-        # --- 200-day SMA & volume confirmation gate ---
-        _close_s = hist_data['Close'].dropna() if (hist_data is not None and not hist_data.empty and 'Close' in hist_data) else pd.Series(dtype=float)
-        sma_200 = float(_close_s.rolling(200, min_periods=200).mean().iloc[-1]) if len(_close_s) >= 200 else None
-        above_sma_200 = (S > sma_200) if sma_200 is not None else None
-        dist_sma_200_pct = round(((S - sma_200) / sma_200) * 100.0, 2) if sma_200 else None
-        _high_52w = float(hist_data['High'].tail(252).max()) if (hist_data is not None and not hist_data.empty and 'High' in hist_data) else S
-        _dist_high_52w_pct = round(((S - _high_52w) / _high_52w) * 100.0, 2) if _high_52w else None
-        _vol_20_avg = float(hist_data['Volume'].tail(20).mean()) if (hist_data is not None and not hist_data.empty and 'Volume' in hist_data) else 0.0
-        vol_ratio_20d = round(float(hist_data['Volume'].iloc[-1]) / _vol_20_avg, 2) if (_vol_20_avg > 0 and 'Volume' in hist_data) else None
-        extended_no_vol_confirm = bool(
-            above_sma_200
-            and _dist_high_52w_pct is not None and _dist_high_52w_pct >= -3.0
-            and (vol_ratio_20d is None or vol_ratio_20d < 1.15)
-        )
-        if above_sma_200 is False:
-            gate_status = "BELOW_200SMA"
-        elif sma_200 is None:
-            gate_status = "INSUFFICIENT_DATA"
-        elif extended_no_vol_confirm:
-            gate_status = "WAIT_FOR_CONFIRMATION"
-        else:
-            gate_status = "PASS"
-
-        # --- Prepare data for recommendation ---
-        decision_data = {
-            'price': S,
-            'rsi': rsi_val,
-            'iv_hv_spread': iv_hv_spread,
-            'pcr': pc_ratio if pc_ratio else 0.5,
-            'beta': beta,
-            'ema_status': ema_status,
-            'bollinger_pos': bollinger_pos,
-            'term_structure': term_structure if term_structure else "Neutral",
-            'market_verdict': weighted_verdict,
-            'market_confidence': weighted_confidence,
-            'atm_strike': atm_strike,
-            'atm_entry': atm_entry,
-            'atm_target': atm_target,
-            'atm_stop': atm_stop,
-            'vix': vix,
-            'atr_pct': atr_pct,
-            'economic_events': economic_events,
-            'upcoming_earnings': upcoming_earnings,
-            'earnings_date': earnings_date.isoformat() if earnings_date else None,
-            'sma_200': round(sma_200, 2) if sma_200 is not None else None,
-            'above_sma_200': above_sma_200,
-            'dist_sma_200_pct': dist_sma_200_pct,
-            'vol_ratio_20d': vol_ratio_20d,
-            'extended_no_vol_confirm': extended_no_vol_confirm,
-            'gate_status': gate_status,
-        }
-        
-        if decision_data.get("upcoming_earnings") is None and decision_data.get("earnings_date"):
-            _ed_fb = pd.to_datetime(decision_data["earnings_date"], errors="coerce")
-            if pd.notna(_ed_fb):
-                _ed_date = _ed_fb.date()
-                decision_data["upcoming_earnings"] = {
-                    "date": _ed_date.isoformat(),
-                    "days_until": (_ed_date - datetime.now().date()).days,
-                }
-
+        # --- Final decision: the same one the daily tracker and Saturday email use ---
         st.session_state['ema_status'] = ema_status
-        # --- Generate recommendation & apply strict two-key gate ---
-        decision = apply_two_key_gate_alignment(
-            decision=get_trading_recommendation(decision_data, cfg),
-            decision_data=decision_data,
-            cfg=cfg,
-            gate_status=gate_status,
-            ema_status=ema_status,
-            sentiment_data=sentiment_data,
-            sentiment_score=sentiment_score,
-            spot_price=S,
-        )
-        import analysis_engine as _ae_dbg
-        with st.expander("DEBUG UI"):
-            st.write("engine_file:", getattr(_ae_dbg, "__file__", "unknown"))
-            st.write("cfg.proxy_mode:", cfg.proxy_mode)
-            st.write("decision_data:", decision_data)
-            st.write("decision:", decision)
-        
+        evaluation = load_final_decision(st.session_state.current_ticker, cfg, sentiment_data)
+        if evaluation is None:
+            st.error("The final decision is unavailable because price data could not be loaded. Please try again.")
+            st.stop()
+        decision = evaluation["rec"]
+        market_verdict = evaluation["payload"]["market_verdict"]
+        market_confidence = evaluation["payload"]["market_confidence"]
+
         # --- Display Recommendation ---
         # Color mapping
         color_map = {
@@ -2531,25 +2314,16 @@ with t_dashboard:
         rec_color = decision.get('rec_color', 'orange')
         if rec_color not in color_map:
             rec_color = 'orange'
-        decision.setdefault('summary', decision.get('gate_reason', 'Gated two-key evaluation'))
-        decision.setdefault('confidence', 50)
-        decision.setdefault('regime', 'GATED')
-        decision.setdefault('entry_zone_low', S * 0.97)
-        decision.setdefault('entry_zone_high', S * 0.99)
-        decision.setdefault('stop_loss', S * 0.93)
-        decision.setdefault('target_price', S * 1.08)
-        decision.setdefault('target_percent', 8.0)
-        decision.setdefault('position_size', 'NONE')
-        decision.setdefault('position_emoji', '⏸️')
-        decision.setdefault('signal_type', decision.get('signal_bucket', 'WATCH'))
-        decision.setdefault('alloc_usd', 0.0)
-        decision.setdefault('est_shares', 0)
-        decision.setdefault('proxy_mode', bool(cfg.proxy_mode))
-        
+        entry_text = {
+            "BUY NOW": "Buy now: the price is inside the entry zone.",
+            "WAIT FOR PRICE": f"Wait: buy only between ${decision['entry_zone_low']:.2f} and ${decision['entry_zone_high']:.2f}.",
+        }.get(decision["entry_status"], "No position to take today.")
+
         st.markdown(f"""
         <div style="border: 2px solid {color_map[rec_color]}; padding: 20px; border-radius: 10px; background-color: {bg_color_map[rec_color]}; margin-bottom: 15px;">
             <h3 style="margin:0; color:{color_map[rec_color]};">{decision['recommendation']}</h3>
             <p style="margin:5px 0 0 0; font-size:1.1rem;">{decision['summary']}</p>
+            <p style="margin:5px 0 0 0; font-weight:600;">{entry_text}</p>
             <p style="margin:2px 0 0 0; font-size:0.85rem; opacity:0.7;">Confidence: {decision['confidence']}% | Regime: {decision['regime']}</p>
         </div>
         """, unsafe_allow_html=True)
@@ -2613,7 +2387,7 @@ with t_dashboard:
             col_e1, col_e2, col_e3 = st.columns(3)
             with col_e1:
                 st.metric("Entry Zone", f"${decision['entry_zone_low']:.2f} - ${decision['entry_zone_high']:.2f}")
-                st.caption(f"Current: ${S:.2f} ({((decision['entry_zone_high']/S)-1)*100:.1f}% below current)")
+                st.caption(f"Current: ${S:.2f} (top of zone is {((decision['entry_zone_high']/S)-1)*100:+.1f}% from current)")
             with col_e2:
                 st.metric("Stop Loss", f"${decision['stop_loss']:.2f}")
                 st.caption(f"Risk: ${S - decision['stop_loss']:.2f} ({((decision['stop_loss']/S)-1)*100:.1f}%)")
@@ -2634,7 +2408,7 @@ with t_dashboard:
                 st.info(f"📊 Elevated beta ({beta:.2f}) - Normal monitoring recommended.")
             
             if cfg.require_exit_alarms and "BUY" in decision['recommendation']:
-                st.warning("🔔 **Exit Alarms Required:** Set both your **stop-loss** and **profit-booking** alarms on your broker immediately after fill, then mark `Alarm_Set = YES` in `Signals_and_Actuals`.")
+                st.warning("🔔 **Exit Alarms Required:** Set both your **stop-loss** and **profit-booking** alarms on your broker immediately after fill, then record the trade in the `Saturday_Signals` tab of your Google Sheet.")
             if atm_entry and atm_strike:
                 st.markdown("#### 📈 Option Contract Recommendation")
                 col_o1, col_o2, col_o3 = st.columns(3)
@@ -2751,7 +2525,7 @@ MY RECOMMENDATION: {decision['recommendation']}
 - Stop Loss: ${decision['stop_loss']:.2f}
 - Target: ${decision['target_price']:.2f}
 - Position Size: {decision['position_size']}
-- Signal Type: {decision['signal_type']}
+- Setup Type: {decision['setup_type'] or 'None (not a BUY)'} | Entry Status: {decision['entry_status'] or 'No entry'}
 - Allocation: ${decision['alloc_usd']:.0f} (Est. Shares: {decision['est_shares']})
 - Data Mode: {'PROXY_MODE' if decision['proxy_mode'] else 'LIVE_CATALYSTS'}
 
@@ -2875,10 +2649,11 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         _overall_rec = decision.get("recommendation", "")
         _overall_bucket = decision.get("signal_bucket", "WATCH")
         _is_avoid_signal = (_overall_bucket == "SELL") or ("AVOID" in _overall_rec)
-        if _is_avoid_signal:
+        _is_buy_now = _overall_bucket == "BUY" and decision["entry_status"] == "BUY NOW"
+        if not _is_buy_now:
             st.warning(
-                f"⛔ **Trade Gate Active ({_overall_rec}):** Strategy rows below are shown for chain reference only. "
-                f"Wait for pullback into `${decision['entry_zone_low']:.2f} - ${decision['entry_zone_high']:.2f}` or signal upgrade before entering calls."
+                f"⛔ **{_overall_rec}: {decision['gate_reason']}.** {entry_text} "
+                "The strategy rows below are for reference only."
             )
         st.caption("💡 Click any row to view detailed analysis in the corresponding strategy tab")
         
@@ -2905,6 +2680,8 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                     
                     if _is_avoid_signal:
                         action = "⛔ AVOID"
+                    elif not _is_buy_now:
+                        action = "⏳ WAIT"
                     elif score >= 65:
                         action = "✅ BUY"
                     elif score >= 55:
@@ -3503,7 +3280,6 @@ with t_ai:
 
             # --- Unified PCR & IV/HV spread from analysis_engine ---
             try:
-                from analysis_engine import fetch_options_metrics as _ae_fetch_options_metrics
                 _opt_metrics = _ae_fetch_options_metrics(
                     st.session_state.current_ticker,
                     S,
@@ -3581,40 +3357,10 @@ with t_ai:
             economic_events = get_economic_events(days_ahead=10)
             upcoming_earnings = get_upcoming_earnings(ticker, days_ahead=10)
 
-            decision_data = {
-                'price': S,
-                'rsi': rsi_val,
-                'iv_hv_spread': iv_hv_spread,
-                'pcr': pc_ratio if pc_ratio else 0.5,
-                'beta': beta,
-                'ema_status': ema_status,
-                'bollinger_pos': ((S - curr['lower']) / (curr['upper'] - curr['lower'])) * 100 if 'lower' in curr and 'upper' in curr else 50,
-                'term_structure': term_structure if term_structure else "Neutral",
-                'market_verdict': weighted_verdict,
-                'market_confidence': weighted_confidence,
-                'vix': vix,
-                'atr_pct': atr_pct,
-                'economic_events': economic_events,
-                'upcoming_earnings': upcoming_earnings,
-            }
-
-            _ai_gate_status = "BELOW_200SMA" if (st.session_state.trend == "Bearish") else "PASS"
-            decision = apply_two_key_gate_alignment(
-                decision=get_trading_recommendation(decision_data, cfg),
-                decision_data=decision_data,
-                cfg=cfg,
-                gate_status=_ai_gate_status,
-                ema_status=ema_status,
-                sentiment_data=sentiment_data,
-                sentiment_score=sentiment_score,
-                spot_price=S,
-            )
-            import analysis_engine as _ae_dbg
-            with st.expander("DEBUG UI"):
-                st.write("engine_file:", getattr(_ae_dbg, "__file__", "unknown"))
-                st.write("cfg.proxy_mode:", cfg.proxy_mode)
-                st.write("decision_data:", decision_data)
-                st.write("decision:", decision)
+            evaluation = load_final_decision(ticker, cfg, sentiment_data)
+            if evaluation is None:
+                return None
+            decision = evaluation["rec"]
 
             macro_context = f"""
 MACRO CONTEXT:
@@ -3692,7 +3438,7 @@ MY RECOMMENDATION: {decision['recommendation']}
 - Stop Loss: ${decision['stop_loss']:.2f}
 - Target: ${decision['target_price']:.2f}
 - Position Size: {decision['position_size']}
-- Signal Type: {decision['signal_type']}
+- Setup Type: {decision['setup_type'] or 'None (not a BUY)'} | Entry Status: {decision['entry_status'] or 'No entry'}
 - Allocation: ${decision['alloc_usd']:.0f} (Est. Shares: {decision['est_shares']})
 - Data Mode: {'PROXY_MODE' if decision['proxy_mode'] else 'LIVE_CATALYSTS'}
 

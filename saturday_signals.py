@@ -6,12 +6,10 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 import gspread
-import pandas as pd
-import yfinance as yf
 from google.oauth2.service_account import Credentials
 
-import analysis_engine as ae
-from analysis_engine import AnalyzerConfig, combine_two_keys, evaluate_two_key_decision
+import trade_log
+from analysis_engine import AnalyzerConfig, evaluate_ticker, fetch_market_context, select_daily_list
 
 
 def get_sheet_client():
@@ -55,67 +53,22 @@ def send_email(subject: str, html_body: str, text_body: str):
         server.sendmail(gmail_user, gmail_user, msg.as_string())
 
 
-def infer_ema_status(payload: dict, rec: dict) -> str:
-    ema_status = str(payload.get("ema_status") or rec.get("ema_status") or "").strip()
-    if ema_status:
-        return ema_status
-    factors = rec.get("factor_details") or []
-    for item in factors:
-        text = str(item)
-        if "8/20 EMA" in text and "BEAR" in text.upper():
-            return "Bearish"
-    return ""
-
-
-def build_rows(
-    tickers: list[str],
-    cfg: AnalyzerConfig,
-    spy_returns: pd.Series,
-    vix: float,
-    run_date: str,
-) -> list[dict]:
+def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float, run_date: str) -> list[dict]:
     rows = []
-    rec_fn = getattr(ae, "get_trading_recommendation", None)
+    evaluations = []
 
     for raw_t in tickers:
         ticker = raw_t.strip().upper()
         if not ticker:
             continue
 
-        if hasattr(ae, "evaluate_two_key_decision"):
-            eval_res = evaluate_two_key_decision(ticker, cfg, spy_returns, vix)
-        elif rec_fn is not None and hasattr(ae, "analyze_ticker"):
-            fallback_res = ae.analyze_ticker(ticker, cfg, rec_fn, spy_returns, vix)
-            if fallback_res:
-                p, r = fallback_res
-                sat_b = str(r.get("signal_bucket", "WATCH")).upper()
-                sat_r = str(r.get("recommendation", "🟡 WATCH"))
-                sat_a = float(r.get("alloc_usd", 0.0) or 0.0)
-                g_status = str(p.get("gate_status") or "PASS")
-                gated_fb = combine_two_keys(
-                    sat_bucket=sat_b,
-                    sat_rec=sat_r,
-                    sat_alloc=sat_a,
-                    gate_status=g_status,
-                    ui_rec="🟡 WAIT (NO LIVE KEY)",
-                    ui_bucket="WATCH",
-                    ema_status=infer_ema_status(p, r),
-                    sentiment_score=p.get("sentiment_score"),
-                    ui_alloc=0.0,
-                    allow_conflict_half_size=False,
-                )
-                merged = dict(r)
-                merged["recommendation"] = gated_fb["final_rec"]
-                merged["signal_bucket"] = gated_fb["final_bucket"]
-                merged["alloc_usd"] = gated_fb["final_alloc"]
-                merged["gate_reason"] = gated_fb["reason"]
-                eval_res = {"payload": p, "rec": merged, "gated": gated_fb}
-            else:
-                eval_res = None
-        else:
-            eval_res = None
+        try:
+            evaluation = evaluate_ticker(ticker, cfg, spy_returns, vix)
+        except Exception as exc:  # one bad ticker must not stop the whole email
+            print(f"Evaluation error on ticker {len(rows) + 1}: {type(exc).__name__}")
+            evaluation = None
 
-        if not eval_res:
+        if not evaluation:
             rows.append({
                 "Run_Date": run_date,
                 "Ticker": ticker,
@@ -128,63 +81,60 @@ def build_rows(
                 "Target_Price": "",
                 "Gate_Status": "NO_DATA",
                 "Reason": "No data returned",
+                "bucket": "WATCH",
+                "score": 0.0,
             })
             continue
 
-        payload = eval_res["payload"]
-        rec = eval_res["rec"]
-        gated = eval_res["gated"]
-
-        final_rec = str(gated.get("final_rec") or rec.get("recommendation", "WATCH"))
-        final_bucket = str(gated.get("final_bucket") or rec.get("signal_bucket", "WATCH")).upper()
-        final_alloc = float(gated.get("final_alloc") if gated.get("final_alloc") is not None else rec.get("alloc_usd", 0.0) or 0.0)
-        reason = str(gated.get("reason") or rec.get("gate_reason") or "")
-        gate_status = str(payload.get("gate_status") or "PASS")
-
-        rows.append({
+        payload, rec = evaluation["payload"], evaluation["rec"]
+        row = {
             "Run_Date": run_date,
             "Ticker": ticker,
-            "Signal": f"{final_bucket} | {final_rec}",
-            "Alloc_USD": round(final_alloc, 2),
-            "Spot": payload.get("price", ""),
-            "Entry_Low": rec.get("entry_zone_low", ""),
-            "Entry_High": rec.get("entry_zone_high", ""),
-            "Stop_Loss": rec.get("stop_loss", ""),
-            "Target_Price": rec.get("target_price", ""),
-            "Gate_Status": gate_status,
-            "Reason": reason,
-        })
+            "Signal": f"{rec['signal_bucket']} | {rec['recommendation']}",
+            "Alloc_USD": 0.0,
+            "Spot": payload["price"],
+            "Entry_Low": rec["entry_zone_low"],
+            "Entry_High": rec["entry_zone_high"],
+            "Stop_Loss": rec["stop_loss"],
+            "Target_Price": rec["target_price"],
+            "Gate_Status": payload["gate_status"],
+            "Reason": rec["gate_reason"],
+            "Setup_Type": rec.get("setup_type", ""),
+            "bucket": rec["signal_bucket"],
+            "score": rec["net_score"],
+        }
+        rows.append(row)
+        evaluations.append({"ticker": ticker, "rec": rec, "row": row})
 
+    # Rank the BUYs and keep the best few that fit the budget
+    shortlist, also_qualified = select_daily_list(evaluations, cfg)
+    for item in shortlist:
+        item["row"]["Alloc_USD"] = item["alloc_usd"]
+        item["row"]["Reason"] = f"{item['rec']['entry_status']} | {item['row']['Reason']}"
+    for item in also_qualified:
+        item["row"]["Reason"] = f"Also qualified, outside the shortlist | {item['row']['Reason']}"
+
+    # Shortlist first, then other BUYs, almost ready and the rest
+    order = {"BUY": 0, "ALMOST": 1}
+    rows.sort(key=lambda r: (order.get(r["bucket"], 2), r["Alloc_USD"] <= 0, -r["score"], r["Ticker"]))
     return rows
 
 
 def main():
+    dry_run = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     sheet_id = os.environ["SHEETS_SPREADSHEET_ID"]
     client = get_sheet_client()
     spreadsheet = client.open_by_key(sheet_id)
 
-    watchlist_ws = get_or_create_worksheet(
-        spreadsheet,
-        "Watchlist",
-        ["Ticker", "Active (Yes/No)", "Status", "Last_Signal", "Last_Alert_Date"],
-    )
-    signals_ws = get_or_create_worksheet(
-        spreadsheet,
-        "Saturday_Signals",
-        [
-            "Run_Date",
-            "Ticker",
-            "Signal",
-            "Alloc_USD",
-            "Spot",
-            "Entry_Low",
-            "Entry_High",
-            "Stop_Loss",
-            "Target_Price",
-            "Gate_Status",
-            "Reason",
-        ],
-    )
+    if dry_run:
+        # Only read: don't create the tab if it is missing
+        watchlist_ws = spreadsheet.worksheet("Watchlist")
+    else:
+        watchlist_ws = get_or_create_worksheet(
+            spreadsheet,
+            "Watchlist",
+            ["Ticker", "Active (Yes/No)", "Status", "Last_Signal", "Last_Alert_Date"],
+        )
 
     wl_rows = watchlist_ws.get_all_values()
     tickers = []
@@ -204,18 +154,7 @@ def main():
 
     run_date = datetime.utcnow().strftime("%Y-%m-%d")
 
-    spy_hist = yf.Ticker("SPY").history(period="1y")
-    spy_returns = (
-        spy_hist["Close"].pct_change().dropna()
-        if (spy_hist is not None and not spy_hist.empty and "Close" in spy_hist)
-        else pd.Series(dtype=float)
-    )
-    vix_hist = yf.Ticker("^VIX").history(period="5d")
-    vix = (
-        float(vix_hist["Close"].dropna().iloc[-1])
-        if (vix_hist is not None and not vix_hist.empty and "Close" in vix_hist)
-        else 18.0
-    )
+    spy_returns, vix = fetch_market_context()
 
     cfg = AnalyzerConfig(
         enable_bounce_buy=False,
@@ -227,32 +166,31 @@ def main():
 
     signal_rows = build_rows(tickers, cfg, spy_returns, vix, run_date)
 
-    # Sort BUYs first by allocation descending
-    signal_rows.sort(
-        key=lambda r: (0 if str(r["Signal"]).startswith("BUY") else 1, -float(r["Alloc_USD"] or 0.0))
+    if dry_run:
+        print("Dry run: nothing written to the sheet and no email sent.")
+        for r in signal_rows:
+            print(r)
+        return
+
+    added, refreshed, left_alone = trade_log.record_signals(spreadsheet, signal_rows, "Saturday")
+
+    buy_rows = [r for r in signal_rows if r["Alloc_USD"] > 0]
+    other_rows = [r for r in signal_rows if r["bucket"] == "BUY" and r["Alloc_USD"] <= 0]
+    almost_rows = [r for r in signal_rows if r["bucket"] == "ALMOST"]
+    watch_rows = [r for r in signal_rows if r["bucket"] not in ("BUY", "ALMOST")]
+
+    subject = (
+        f"Saturday Signals ({run_date}) — {len(buy_rows)} BUY / {len(other_rows)} ALSO QUALIFIED / "
+        f"{len(almost_rows)} ALMOST / {len(watch_rows)} WATCH"
     )
 
-    headers_out = [
-        "Run_Date",
-        "Ticker",
-        "Signal",
-        "Alloc_USD",
-        "Spot",
-        "Entry_Low",
-        "Entry_High",
-        "Stop_Loss",
-        "Target_Price",
-        "Gate_Status",
-        "Reason",
-    ]
-    values_to_append = [[r.get(h, "") for h in headers_out] for r in signal_rows]
-    if values_to_append:
-        signals_ws.append_rows(values_to_append, value_input_option="USER_ENTERED")
-
-    buy_rows = [r for r in signal_rows if str(r["Signal"]).startswith("BUY")]
-    watch_rows = [r for r in signal_rows if not str(r["Signal"]).startswith("BUY")]
-
-    subject = f"Saturday Signals ({run_date}) — {len(buy_rows)} BUY / {len(watch_rows)} WATCH"
+    def html_table(title, items):
+        return f"""
+    <h3>{title}</h3>
+    <table border="1" cellpadding="6" cellspacing="0">
+      <tr><th>Ticker</th><th>Signal</th><th>Alloc</th><th>Entry Zone</th><th>Stop</th><th>Reason</th></tr>
+      {fmt_html_rows(items)}
+    </table>"""
 
     def fmt_html_rows(items):
         if not items:
@@ -269,16 +207,10 @@ def main():
     html_body = f"""
     <h2>Saturday Signals Digest ({run_date})</h2>
     <p><b>VIX:</b> {vix:.1f} | <b>Weekly Budget:</b> ${cfg.weekly_budget:.0f}</p>
-    <h3>🟢 BUY Candidates</h3>
-    <table border="1" cellpadding="6" cellspacing="0">
-      <tr><th>Ticker</th><th>Signal</th><th>Alloc</th><th>Entry Zone</th><th>Stop</th><th>Reason</th></tr>
-      {fmt_html_rows(buy_rows)}
-    </table>
-    <h3>🟡 Watch / Gated</h3>
-    <table border="1" cellpadding="6" cellspacing="0">
-      <tr><th>Ticker</th><th>Signal</th><th>Alloc</th><th>Entry Zone</th><th>Stop</th><th>Reason</th></tr>
-      {fmt_html_rows(watch_rows)}
-    </table>
+    {html_table("🟢 BUY List", buy_rows)}
+    {html_table("🟢 Also Qualified", other_rows)}
+    {html_table("🟡 Almost Ready", almost_rows)}
+    {html_table("⚪ Watch / Avoid", watch_rows)}
     <p><i>Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position.</i></p>
     """
 
@@ -289,15 +221,18 @@ def main():
         )
     if not buy_rows:
         text_lines.append("- None")
-    text_lines.extend(["", "WATCH / GATED:"])
-    for r in watch_rows:
-        text_lines.append(
-            f"- {r['Ticker']}: {r['Signal']} | ${r['Alloc_USD']:.0f} | Gate {r['Gate_Status']} | {r['Reason']}"
-        )
+    for title, items in (("ALSO QUALIFIED", other_rows), ("ALMOST READY", almost_rows), ("WATCH / AVOID", watch_rows)):
+        text_lines.extend(["", f"{title}:"])
+        text_lines.extend(f"- {r['Ticker']}: {r['Signal']} | {r['Reason']}" for r in items)
+        if not items:
+            text_lines.append("- None")
     text_body = "\n".join(text_lines)
 
     send_email(subject, html_body, text_body)
-    print(f"Done. Appended {len(values_to_append)} rows and sent email: {subject}")
+    print(
+        f"Done. Added {added} rows, refreshed {refreshed}, left {left_alone} with trades alone. "
+        f"Sent email: {subject}"
+    )
 
 
 if __name__ == "__main__":
