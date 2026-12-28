@@ -215,8 +215,8 @@ def parse_saturday_rows(values: list[list[str]], ticker: str) -> dict:
     return newest or {"status": "none"}
 
 
-def read_saturday_values(credentials_json, spreadsheet_id: str) -> list[list[str]]:
-    """Read the Saturday_Signals tab. The access requested is read-only."""
+def read_sheet_values(credentials_json, spreadsheet_id: str, tab: str = SIGNALS_TAB) -> list[list[str]]:
+    """Read one tab of the Google Sheet. The access requested is read-only."""
     import gspread
     from google.oauth2.service_account import Credentials
 
@@ -226,7 +226,7 @@ def read_saturday_values(credentials_json, spreadsheet_id: str) -> list[list[str
     )
     client = gspread.authorize(creds)
     client.set_timeout(15)
-    return client.open_by_key(spreadsheet_id).worksheet(SIGNALS_TAB).get_all_values()
+    return client.open_by_key(spreadsheet_id).worksheet(tab).get_all_values()
 
 
 def render_summary(st, summary: dict) -> None:
