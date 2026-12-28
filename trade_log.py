@@ -16,6 +16,7 @@ SCORECARD_TAB = "Scorecard"
 SIGNAL_COLUMNS = [
     "Run_Date", "Ticker", "Signal", "Alloc_USD", "Spot", "Entry_Low", "Entry_High",
     "Stop_Loss", "Target_Price", "Gate_Status", "Reason", "Setup_Type", "Source",
+    "Entry_Status", "Max_Hold_Days",
 ]
 # Filled in by you
 TRADE_COLUMNS = [
@@ -24,7 +25,12 @@ TRADE_COLUMNS = [
 ]
 # Worked out by the sheet
 RESULT_COLUMNS = ["Invested_USD", "PnL_USD", "PnL_Pct", "Result"]
-ALL_COLUMNS = SIGNAL_COLUMNS + TRADE_COLUMNS + RESULT_COLUMNS
+# Filled in by practice_results.py: the result if you had followed the BUY exactly
+PRACTICE_COLUMNS = [
+    "Practice_Entry_Date", "Practice_Entry", "Practice_Exit_Date", "Practice_Exit",
+    "Practice_Pct", "Practice_SPY_Pct", "Practice_Result",
+]
+ALL_COLUMNS = SIGNAL_COLUMNS + TRADE_COLUMNS + RESULT_COLUMNS + PRACTICE_COLUMNS
 
 DROPDOWNS = {
     "Traded": ["Yes", "No"],
@@ -135,6 +141,10 @@ def _format_columns(spreadsheet, ws, headers, names):
             }}})
         number_format = {
             "PnL_Pct": {"type": "PERCENT", "pattern": "0.0%"},
+            "Practice_Pct": {"type": "PERCENT", "pattern": "0.0%"},
+            "Practice_SPY_Pct": {"type": "PERCENT", "pattern": "0.0%"},
+            "Practice_Entry_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
+            "Practice_Exit_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
             "Entry_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
             "Exit_Date": {"type": "DATE", "pattern": "yyyy-mm-dd"},
         }.get(name)

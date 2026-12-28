@@ -100,6 +100,8 @@ def build_rows(tickers: list[str], cfg: AnalyzerConfig, spy_returns, vix: float,
             "Gate_Status": payload["gate_status"],
             "Reason": rec["gate_reason"],
             "Setup_Type": rec.get("setup_type", ""),
+            "Entry_Status": rec.get("entry_status", ""),
+            "Max_Hold_Days": rec.get("max_hold_days") or "",
             "bucket": rec["signal_bucket"],
             "score": rec["net_score"],
         }

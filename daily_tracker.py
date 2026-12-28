@@ -9,6 +9,7 @@ import gspread
 import yfinance as yf
 from google.oauth2.service_account import Credentials
 
+import practice_results
 import trade_log
 from analysis_engine import (
     TREND_MAX_HOLD_DAYS,
@@ -209,6 +210,8 @@ def main():
             "Gate_Status": e["payload"]["gate_status"],
             "Reason": f"{e['rec']['entry_status']} | {e['rec']['gate_reason']}",
             "Setup_Type": e["rec"].get("setup_type", ""),
+            "Entry_Status": e["rec"].get("entry_status", ""),
+            "Max_Hold_Days": e["rec"].get("max_hold_days") or "",
         }
         for e in shortlist + also_qualified + practice
     ]
@@ -237,6 +240,15 @@ def main():
             watchlist_summary.append(
                 "Today's BUYs could not be recorded in the Saturday_Signals tab. See the job log."
             )
+
+    # Work out how past BUYs would have done. This must not stop the email either.
+    try:
+        no_prices = practice_results.update_practice_results(sheet.spreadsheet)
+        if no_prices:
+            watchlist_summary.append(f"No prices for the practice results of: {', '.join(no_prices)}")
+    except Exception as exc:
+        print(f"Could not update the practice results: {type(exc).__name__}")
+        watchlist_summary.append("Practice trade results could not be updated today.")
 
     # Build & send Daily Summary email
     subject = f"Daily Options Tracker Summary ({today_str})"
