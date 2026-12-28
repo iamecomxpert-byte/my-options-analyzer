@@ -8,6 +8,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
+import yfinance as yf
+
 from analysis_engine import BUY_WIN_RATE, evaluate_ticker, fetch_market_context, select_daily_list
 from trade_log import is_option, to_date, to_number
 
@@ -86,6 +88,44 @@ def evaluate_list(stocks: list[dict], cfg) -> list[dict]:
         return list(pool.map(check, stocks))
 
 
+def fetch_industries(tickers: list[str]) -> dict:
+    """Yahoo's industry for each ticker. None when it can't be found, for example for a fund."""
+    def find(ticker):
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1)
+            try:
+                quotes = yf.Search(ticker, max_results=5, news_count=0).quotes
+                return next((q.get("industry") for q in quotes if q.get("symbol") == ticker), None)
+            except Exception:
+                pass
+        return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(zip(tickers, pool.map(find, tickers)))
+
+
+def buy_tickers(rows: list[dict]) -> list[str]:
+    return [r["ticker"] for r in rows if r["rank"] in (1, 2, 3)]
+
+
+def industry_warnings(rows: list[dict], industries: dict) -> list[str]:
+    """Point out BUYs in the same industry. This never changes the order or a decision."""
+    buys, groups = buy_tickers(rows), {}
+    for ticker in buys:
+        if industries.get(ticker):
+            groups.setdefault(industries[ticker], []).append(ticker)
+    warnings = [
+        f"{', '.join(names[:-1])} and {names[-1]} are in the same industry ({industry.replace('—', ', ')}), "
+        "so they tend to rise and fall together. Consider taking only one."
+        for industry, names in groups.items() if len(names) > 1
+    ]
+    unknown = [t for t in buys if not industries.get(t)]
+    if unknown and len(buys) > 1:
+        warnings.append(f"No industry was found for {', '.join(unknown)}, so compare {'it' if len(unknown) == 1 else 'them'} with the other BUYs yourself.")
+    return warnings
+
+
 def holding_back(rec: dict) -> str:
     """What a stock is missing to be a BUY, in plain words."""
     if rec.get("missing"):
@@ -143,6 +183,10 @@ def build_rows(evaluations: list[dict], cfg, spent: float = 0.0, trades: int = 0
                     f"{when[0].upper()}{when[1:]}: ${rec['entry_zone_low']:.2f} to ${rec['entry_zone_high']:.2f}. "
                     f"Stop ${rec['stop_loss']:.2f}, target ${rec['target_price']:.2f}."
                 )
+                if rec["alloc_usd"] and row["price"]:
+                    # On the full amount for one trade, also for a BUY that is over this week's limit
+                    row["loss"] = rec["alloc_usd"] * (row["price"] - rec["stop_loss"]) / row["price"]
+                    row["loss_on"] = rec["alloc_usd"]
                 if rec.get("max_hold_days"):
                     row["note"] += f" Close after {rec['max_hold_days']} trading days if neither is hit."
                 if rec.get("earnings_days_until") is None:
@@ -201,8 +245,9 @@ def as_table(rows: list[dict]) -> str:
     def safe(text):
         return str(text).replace("|", "/").replace("$", "\\$")
 
-    lines = ["| Stock | Price | Decision | Score | Why, or what to do |", "|---|---|---|---|---|"]
+    lines = ["| Stock | Price | Decision | Loss at stop | Score | Why, or what to do |", "|---|---|---|---|---|---|"]
     for r in rows:
         price = f"${r['price']:.2f}" if r["price"] is not None else "–"
-        lines.append(f"| **{safe(r['ticker'])}** | {safe(price)} | {safe(r['label'])} | {r['score_text']} | {safe(r['note'])} |")
+        loss = f"${r['loss']:.0f} on ${r['loss_on']:.0f}" if r.get("loss") else ""
+        lines.append(f"| **{safe(r['ticker'])}** | {safe(price)} | {safe(r['label'])} | {safe(loss)} | {r['score_text']} | {safe(r['note'])} |")
     return "\n".join(lines)
