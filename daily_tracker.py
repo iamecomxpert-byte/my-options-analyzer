@@ -12,7 +12,7 @@ from google.oauth2.service_account import Credentials
 import practice_results
 import trade_log
 from analysis_engine import (
-    TREND_MAX_HOLD_DAYS,
+    MAX_HOLD_DAYS,
     AnalyzerConfig,
     evaluate_ticker,
     fetch_market_context,
@@ -49,7 +49,7 @@ def describe_buy(ticker: str, rec: dict, live_price: float | None, alloc_usd: fl
     if rec["is_practice"]:
         size = "$0 practice"
     else:
-        size = f"${alloc_usd:.0f}" if alloc_usd > 0 else "$0 (outside today's shortlist)"
+        size = f"${alloc_usd:.0f}" if alloc_usd > 0 else "$0 (outside the shortlist or weekly limit)"
     hold = f" | Close after {rec['max_hold_days']} trading days" if rec["max_hold_days"] else ""
     return (
         f"{ticker}: {rec['recommendation']} | {action} | {size} | Spot: {spot} | "
@@ -97,12 +97,20 @@ def main():
 
     # Match your analyzer config
     cfg = AnalyzerConfig(
-        enable_bounce_buy=False,
-        weekly_budget=1000.0,
+        weekly_budget=500.0,
         max_positions_per_week=2,
         proxy_mode=True,
         require_exit_alarms=True,
     )
+
+    # What you have already used this week, from the trades you logged in the sheet
+    limit_note = ""
+    try:
+        spent, trades, open_tickers = trade_log.week_usage(sheet.spreadsheet, datetime.utcnow().date())
+    except Exception as exc:  # must not stop the email
+        print(f"Could not read this week's trades: {type(exc).__name__}")
+        spent, trades, open_tickers = 0.0, 0, set()
+        limit_note = "Could not read this week's trades, so check your weekly limit yourself."
 
     evaluations = []
     exit_alerts = []
@@ -167,6 +175,10 @@ def main():
         rec = evaluation["rec"]
         updates.append((r_idx, "Last_Signal", f"{rec['signal_bucket']} | {rec['recommendation']}"))
 
+        if rec["signal_bucket"] == "BUY" and ticker in open_tickers:
+            watchlist_summary.append(f"{ticker} — still a BUY, but you already have an open trade in it")
+            continue
+
         if rec["signal_bucket"] == "BUY":
             evaluations.append(
                 {
@@ -185,7 +197,9 @@ def main():
             watchlist_summary.append(line)
 
     # Rank the BUYs and keep the best few that fit the budget
-    shortlist, also_qualified, practice = select_daily_list(evaluations, cfg)
+    shortlist, also_qualified, practice = select_daily_list(evaluations, cfg, spent, trades)
+    if not limit_note:
+        limit_note = f"This week so far: {trades} of {cfg.max_positions_per_week} trades, ${spent:.0f} of ${cfg.weekly_budget:.0f}."
     new_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], e["alloc_usd"]) for e in shortlist]
     other_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], 0.0) for e in also_qualified]
     practice_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], 0.0) for e in practice]
@@ -217,13 +231,13 @@ def main():
     ]
 
     try:
-        for ticker, entered, held in trade_log.overdue_trend_trades(
-            sheet.spreadsheet, datetime.utcnow().date(), TREND_MAX_HOLD_DAYS
+        for ticker, entered, held in trade_log.overdue_trades(
+            sheet.spreadsheet, datetime.utcnow().date(), MAX_HOLD_DAYS
         ):
-            exit_alerts.append(f"{ticker}: TIME LIMIT, Trend trade from {entered} held about {held} trading days")
+            exit_alerts.append(f"{ticker}: TIME LIMIT, trade from {entered} held about {held} trading days")
     except Exception as exc:  # must not stop the email
-        print(f"Could not check the Trend time limit: {type(exc).__name__}")
-        watchlist_summary.append("The time limit on open Trend trades could not be checked today.")
+        print(f"Could not check the time limit: {type(exc).__name__}")
+        watchlist_summary.append("The time limit on open trades could not be checked today.")
 
     # Batch-write updates back to Watchlist
     for row_num, col_name, value in updates:
@@ -265,7 +279,8 @@ def main():
     <p><b>VIX:</b> {vix:.1f}</p>
     <h3>🚨 Exit Alerts (Stop Loss / Target Hit / Time Limit)</h3>
     <ul>{fmt_list(exit_alerts, "No exit triggers hit today.")}</ul>
-    <h3>🟢 Today's BUY List (best {cfg.max_positions_per_week}, up to ${cfg.weekly_budget:.0f})</h3>
+    <h3>🟢 Today's BUY List (up to {cfg.max_positions_per_week} new trades and ${cfg.weekly_budget:.0f} a week)</h3>
+    <p>{limit_note}</p>
     <ul>{fmt_list(new_buys, "No BUY signals today.")}</ul>
     <h3>🟢 Also Qualified</h3>
     <ul>{fmt_list(other_buys, "None.")}</ul>
@@ -281,7 +296,7 @@ def main():
     text_body = (
         f"Daily Options & Entry Tracker ({today_str}) | VIX: {vix:.1f}\n\n"
         f"EXIT ALERTS:\n" + ("\n".join(exit_alerts) or "None") + "\n\n"
-        f"TODAY'S BUY LIST:\n" + ("\n".join(new_buys) or "None") + "\n\n"
+        f"TODAY'S BUY LIST:\n{limit_note}\n" + ("\n".join(new_buys) or "None") + "\n\n"
         f"ALSO QUALIFIED:\n" + ("\n".join(other_buys) or "None") + "\n\n"
         f"PRACTICE TRADES ($0, NO MONEY IN):\n" + ("\n".join(practice_buys) or "None") + "\n\n"
         f"ALMOST READY:\n" + ("\n".join(almost_ready) or "None") + "\n\n"

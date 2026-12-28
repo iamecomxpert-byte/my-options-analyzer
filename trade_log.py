@@ -259,8 +259,8 @@ def invested_since(spreadsheet, first_day):
     return total
 
 
-def overdue_trend_trades(spreadsheet, today, max_days):
-    """Open Trend trades held for max_days weekdays or more, as (ticker, entry date, days)."""
+def overdue_trades(spreadsheet, today, max_days):
+    """Open BUY trades held for max_days weekdays or more, as (ticker, entry date, days)."""
     try:
         ws = spreadsheet.worksheet(SIGNALS_TAB)
     except gspread.WorksheetNotFound:
@@ -276,7 +276,7 @@ def overdue_trend_trades(spreadsheet, today, max_days):
         entered = to_date(cell["Entry_Date"])
         is_open = cell["Exit_Date"] == "" and cell["Exit_Price"] == ""
         if (
-            str(cell["Traded"]).strip().upper() != "YES" or cell["Setup_Type"] != "TREND"
+            str(cell["Traded"]).strip().upper() != "YES" or cell["Setup_Type"] not in ("TREND", "DIP")
             or not is_open or entered is None or entered > today
         ):
             continue
@@ -284,3 +284,20 @@ def overdue_trend_trades(spreadsheet, today, max_days):
         if held >= max_days:
             overdue.append((cell["Ticker"], entered, held))
     return overdue
+
+
+def week_usage(spreadsheet, today):
+    """Return (dollars, number of trades) entered since Monday, and the tickers with an open trade."""
+    ws, col = open_signals_tab(spreadsheet)
+    monday = today - timedelta(days=today.weekday())
+    dollars, trades, open_tickers = 0.0, 0, set()
+    for row in ws.get_all_values(value_render_option="UNFORMATTED_VALUE")[1:]:
+        if str(_get_cell(row, col["Traded"])).strip().upper() != "YES":
+            continue
+        if _get_cell(row, col["Exit_Date"]) == "" and _get_cell(row, col["Exit_Price"]) == "":
+            open_tickers.add(str(_get_cell(row, col["Ticker"])).strip().upper())
+        entered = to_date(_get_cell(row, col["Entry_Date"]))
+        if entered and entered >= monday:
+            trades += 1
+            dollars += to_number(_get_cell(row, col["Invested_USD"])) or 0.0
+    return dollars, trades, open_tickers
