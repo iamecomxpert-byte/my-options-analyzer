@@ -31,16 +31,12 @@ def get_cached_market_context():
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def get_final_decision(ticker, weekly_budget, max_positions, enable_bounce, bounce_target_mult,
-                       bounce_size_mult, proxy_mode, sentiment_score):
+def get_final_decision(ticker, weekly_budget, max_positions, proxy_mode, sentiment_score):
     """The same final decision the daily tracker and Saturday email use, kept for 5 minutes."""
     spy_returns, vix = get_cached_market_context()
     return evaluate_ticker(
         ticker,
         AnalyzerConfig(
-            enable_bounce_buy=enable_bounce,
-            bounce_target_mult=bounce_target_mult,
-            bounce_size_mult=bounce_size_mult,
             weekly_budget=weekly_budget,
             max_positions_per_week=max_positions,
             proxy_mode=proxy_mode,
@@ -56,8 +52,7 @@ def load_final_decision(ticker, cfg, sentiment_data):
     score = sentiment_data.get("sentiment_score") if sentiment_data else None
     try:
         evaluation = get_final_decision(
-            ticker, cfg.weekly_budget, cfg.max_positions_per_week, cfg.enable_bounce_buy,
-            cfg.bounce_target_mult, cfg.bounce_size_mult, cfg.proxy_mode,
+            ticker, cfg.weekly_budget, cfg.max_positions_per_week, cfg.proxy_mode,
             float(score) if score is not None else None,
         )
         return evaluation
@@ -1722,12 +1717,9 @@ with st.sidebar:
     st.session_state.profit_target_pct = profit_target_pct
     st.session_state.stop_loss_pct = stop_loss_pct
     st.divider()
-    st.subheader("💵 Weekly Plan ($1,000)")
-    weekly_budget = st.number_input("Weekly Budget ($)", min_value=100.0, max_value=100000.0, value=1000.0, step=100.0)
+    st.subheader("💵 Weekly Plan")
+    weekly_budget = st.number_input("Weekly Budget ($)", min_value=100.0, max_value=100000.0, value=500.0, step=50.0)
     max_positions_per_week = st.slider("Max Positions / Week", 1, 5, 2)
-    enable_bounce_buy = st.checkbox("Opt-in BOUNCE_BUY (Relief)", value=False)
-    bounce_target_mult = st.slider("BOUNCE Target Mult", 0.50, 1.25, 0.75, step=0.05)
-    bounce_size_mult = st.slider("BOUNCE Size Mult", 0.25, 1.00, 0.50, step=0.05)
 
     has_live_sentiment = st.session_state.current_sentiment is not None
     proxy_mode_val, _ = resolve_run_mode(
@@ -1735,9 +1727,6 @@ with st.sidebar:
         has_live_feeds=has_live_sentiment,
     )
     cfg = AnalyzerConfig(
-        enable_bounce_buy=enable_bounce_buy,
-        bounce_target_mult=bounce_target_mult,
-        bounce_size_mult=bounce_size_mult,
         weekly_budget=weekly_budget,
         max_positions_per_week=max_positions_per_week,
         proxy_mode=proxy_mode_val,
@@ -1947,7 +1936,7 @@ with t_dashboard:
     vix = 15
 
     mode_label = "PROXY_MODE (Neutral sentiment/PCR defaults)" if cfg.proxy_mode else "LIVE_CATALYSTS"
-    st.caption(f"Run Mode: **{mode_label}** | BOUNCE_BUY: **{'ON' if cfg.enable_bounce_buy else 'OFF'}** | Exit alarms required before entry.")
+    st.caption(f"Run Mode: **{mode_label}** | Exit alarms required before entry.")
     
     # Only show dashboard if ticker data is available
     if st.session_state.price and st.session_state.expiries:
