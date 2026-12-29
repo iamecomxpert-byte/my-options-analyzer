@@ -9,23 +9,102 @@ It does no market maths. It takes decisions made elsewhere and turns them into o
 """
 import json
 import math
+import re
 from datetime import date, datetime
 from html import escape
 
 from analysis_engine import BUY_WIN_RATE
 from trade_log import SIGNALS_TAB, to_date
 
-COLORS = {
-    "green": ("#28a745", "rgba(40, 167, 69, 0.12)"),
-    "orange": ("#ff9800", "rgba(255, 152, 0, 0.12)"),
-    "red": ("#dc3545", "rgba(220, 53, 69, 0.12)"),
-    "blue": ("#0d6efd", "rgba(13, 110, 253, 0.10)"),
-    "grey": ("#6c757d", "rgba(108, 117, 125, 0.12)"),
+COLORS = {"green": "#1e7a4c", "orange": "#8a5a00", "red": "#b3372f", "blue": "#1f4e79", "grey": "#55615e"}
+INK = COLORS["blue"]  # the one accent color; green, amber and red are only for decisions
+
+# The look of the whole dashboard: a broker's trade ticket on white and cool grey paper.
+# Design method adapted from "unslop" by Damir Sokolovsky (github.com/heydamir/unslop, CC BY 4.0).
+STYLE = """<style>
+[data-testid="stMainBlockContainer"]{max-width:1440px;padding:3.5rem 2rem 4rem}
+[data-testid="stMetricValue"],.tk,[data-testid="stMarkdownContainer"] table{font-variant-numeric:tabular-nums}
+[data-testid="stMetricValue"]{font-size:1.5rem;line-height:1.35}
+[data-testid="stMetricValue"] *{white-space:normal;overflow:visible;text-overflow:clip}
+[data-testid="stMetricLabel"]{color:#55615e}
+[data-testid="stMain"] h2{font-size:1.75rem;font-weight:600;letter-spacing:0}
+[data-testid="stMain"] h3{font-size:1.2rem;font-weight:600;letter-spacing:0}
+[data-testid="stMain"] h4{font-size:1rem;font-weight:600;letter-spacing:0}
+[data-testid="stSidebar"] h3{font-size:1rem;font-weight:600;letter-spacing:0}
+[data-testid="stMarkdownContainer"] hr{margin:8px 0;border-color:#dde3e0}
+[data-testid="stMarkdownContainer"] table{width:100%;border-collapse:collapse}
+[data-testid="stMarkdownContainer"] th,[data-testid="stMarkdownContainer"] td{border:0;border-bottom:1px solid #dde3e0;padding:8px 12px 8px 0;text-align:left}
+[data-testid="stMarkdownContainer"] th{font-weight:400;font-size:.875rem;color:#55615e}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]){background:#f3f5f4;color:#1b2422}
+.tk{border:1px solid #cfd7d3;border-radius:12px;overflow:hidden;margin-bottom:8px;color:#1b2422}
+.tk-top{padding:16px 24px;border-left:6px solid}
+.tk-act{font-size:1.6rem;font-weight:600;line-height:1.25}
+.tk-sm{font-size:.875rem;color:#55615e}
+.tk-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:#dde3e0;border-top:1px solid #dde3e0}
+.tk-grid>div{background:#fff;padding:12px 24px}
+.tk-facts{display:grid;grid-template-columns:1fr 1fr;column-gap:48px;padding:4px 24px 16px 30px}
+.tk-facts>div{display:flex;justify-content:space-between;gap:16px;border-top:1px solid #dde3e0;padding:8px 0}
+.tk-val{font-size:1.5rem;line-height:1.35}
+.tk-line{position:relative;height:96px;margin:0 72px;border-top:0}
+.tk-wrap{border-top:1px solid #dde3e0}
+.tk-line i{position:absolute;display:block}
+.tk-line span{position:absolute;transform:translateX(-50%);white-space:nowrap;font-size:.875rem;color:#55615e}
+@media (max-width:640px){
+[data-testid="stMainBlockContainer"]{padding:3.5rem 1rem 3rem}
+[data-testid="stMarkdownContainer"] table{display:block;overflow-x:auto}
+.tk-grid{grid-template-columns:1fr 1fr}.tk-grid>div{padding:12px 16px}.tk-top{padding:16px}
+.tk-facts{grid-template-columns:1fr;padding:4px 16px 12px}.tk-line{margin:0 48px}
 }
+</style>"""
 SETUP_NAMES = {"TREND": "Trend BUY", "DIP": "Dip BUY"}
 BUCKET_NAMES = {"BUY": "BUY", "ALMOST": "Almost ready", "WATCH": "WAIT", "SELL": "AVOID"}
 SATURDAY_MAX_AGE_DAYS = 7
 EARNINGS_WARNING_DAYS = 10
+
+
+def plain(text) -> str:
+    """The same words without emoji. The emails keep theirs; the dashboard shows plain text."""
+    return re.sub("(?:[\U0001F300-\U0001FAFF\u2600-\u27BF\u23E0-\u23FF]\uFE0F?)+ ?", "", str(text)).strip()
+
+
+def factor_line(detail) -> str:
+    """One reason from the engine, marked in words: for, against, minor or neutral."""
+    mark = str(detail)[:1]
+    side = {"✅": ":green[For]", "❌": ":red[Against]", "🟡": "Minor", "⚪": "Neutral"}.get(mark, "Note")
+    return f"- {side}: {plain(detail)}".replace("$", "\\$")
+
+
+def _html(text) -> str:
+    return escape(str(text)).replace("$", "&#36;")
+
+
+def card(color: str, title, *lines, facts=(), extra: str = "") -> str:
+    """A ticket: a colored edge, a title, lines of text and an optional list of facts."""
+    body = "".join(f"<div{' class=tk-sm' if i > 1 else ''}>{_html(line)}</div>" for i, line in enumerate(lines) if line)
+    listed = "".join(f"<div><span class=tk-sm>{_html(k)}</span><span>{_html(v)}</span></div>" for k, v in facts)
+    return (
+        f'<div class="tk"><div class="tk-top" style="border-left-color:{color}">'
+        f'<div class="tk-act" style="color:{color}">{_html(title)}</div>{body}</div>'
+        + (f'<div class="tk-facts">{listed}</div>' if listed else "") + extra + "</div>"
+    )
+
+
+def price_line(plan: dict) -> str:
+    """Stop, buy zone, today's price and target on one line, all from numbers already on the page."""
+    points = [plan[k] for k in ("stop", "low", "high", "target", "price")]
+    start, width = min(points), (max(points) - min(points)) or 1
+    at = lambda price: f"{(price - start) / width * 100:.1f}%"
+    tick = lambda price: f'<i style="left:{at(price)};top:36px;width:2px;height:20px;background:#1b2422"></i>'
+    label = lambda price, top, text: f'<span style="left:{at(price)};top:{top}px">{_html(text)}</span>'
+    return (
+        '<div class="tk-wrap"><div class="tk-line"><i style="left:0;right:0;top:45px;height:2px;background:#cfd7d3"></i>'
+        f'<i style="left:{at(plan["low"])};width:{(plan["high"] - plan["low"]) / width * 100:.1f}%;top:40px;height:12px;'
+        f'background:#cfe3d8;border:1px solid {COLORS["green"]}"></i>'
+        + tick(plan["stop"]) + tick(plan["target"]) + tick(plan["price"])
+        + label(plan["price"], 10, f"Now ${plan['price']:.2f}") + label(plan["stop"], 62, f"Stop ${plan['stop']:.2f}")
+        + label((plan["low"] + plan["high"]) / 2, 62, "Buy zone") + label(plan["target"], 62, f"Target ${plan['target']:.2f}")
+        + "</div></div>"
+    )
 
 
 def _verdict_word(verdict) -> str:
@@ -112,7 +191,7 @@ def build_summary(rec: dict, price, market: dict, saturday: dict | None = None,
         shares = int(alloc // entry)
         spend = shares * entry if shares else alloc
         plan = {
-            "low": low, "high": high, "alloc": alloc, "shares": shares, "spend": spend, "in_zone": buy_now,
+            "price": float(price), "low": low, "high": high, "alloc": alloc, "shares": shares, "spend": spend, "in_zone": buy_now,
             "practice": practice, "stop": stop, "target": target,
             "loss_pct": (entry - stop) / entry * 100, "gain_pct": (target - entry) / entry * 100,
             "loss": spend * (entry - stop) / entry, "gain": spend * (target - entry) / entry,
@@ -234,34 +313,30 @@ def read_sheet_values(credentials_json, spreadsheet_id: str, tab: str = SIGNALS_
 
 
 def render_summary(st, summary: dict) -> None:
-    """Draw the summary with Streamlit."""
-    line, background = COLORS[summary["color"]]
-    st.subheader("🧭 Strategy Summary")
-    st.markdown(
-        f'<div style="border:2px solid {line};background:{background};border-radius:10px;padding:16px 20px;margin-bottom:12px;">'
-        f'<div style="font-size:1.6rem;font-weight:700;color:{line};">{escape(summary["action"])}</div>'
-        f'<div style="font-size:1.05rem;margin-top:4px;">{escape(summary["reason"]).replace("$", "&#36;")}</div></div>',
-        unsafe_allow_html=True,
-    )
-    plan = summary["plan"]
+    """Draw the summary as a trade ticket with Streamlit."""
+    st.subheader("Strategy summary")
+    plan, extra = summary["plan"], ""
     if plan:
-        cols = st.columns(4)
-        cols[0].metric("Buy zone", f"${plan['low']:.0f} – ${plan['high']:.0f}" if plan["low"] >= 100 else f"${plan['low']:.2f} – ${plan['high']:.2f}")
-        cols[0].caption(f"Exactly \\${plan['low']:.2f} to \\${plan['high']:.2f}. Price is {'inside' if plan['in_zone'] else 'outside'}.")
-        cols[1].metric("Spend up to", f"${plan['alloc']:.0f}")
-        cols[2].metric("Stop loss", f"${plan['stop']:.2f}")
-        cols[3].metric("Target", f"${plan['target']:.2f}")
+        zone = f"${plan['low']:.0f} – ${plan['high']:.0f}" if plan["low"] >= 100 else f"${plan['low']:.2f} – ${plan['high']:.2f}"
         if plan["practice"]:
-            cols[1].caption("Practice only")
-            cols[2].caption(f"{plan['loss_pct']:.1f}% below entry")
-            cols[3].caption(f"{plan['gain_pct']:.1f}% above entry")
+            under = ("Practice only", f"{plan['loss_pct']:.1f}% below entry", f"{plan['gain_pct']:.1f}% above entry")
         else:
-            cols[1].caption(f"{plan['shares']} share{'s' if plan['shares'] != 1 else ''} = \\${plan['spend']:.0f}" if plan["shares"] else "Less than one whole share")
-            cols[2].caption(f"Lose about \\${plan['loss']:.0f}")
-            cols[3].caption(f"Gain about \\${plan['gain']:.0f}")
+            under = (
+                f"{plan['shares']} share{'s' if plan['shares'] != 1 else ''} = ${plan['spend']:.0f}" if plan["shares"] else "Less than one whole share",
+                f"Lose about ${plan['loss']:.0f}", f"Gain about ${plan['gain']:.0f}",
+            )
+        cells = (
+            ("Buy zone", zone, f"Exactly ${plan['low']:.2f} to ${plan['high']:.2f}. Price is {'inside' if plan['in_zone'] else 'outside'}."),
+            ("Spend up to", f"${plan['alloc']:.0f}", under[0]),
+            ("Stop loss", f"${plan['stop']:.2f}", under[1]),
+            ("Target", f"${plan['target']:.2f}", under[2]),
+        )
+        extra = '<div class="tk-grid">' + "".join(
+            f'<div><div class="tk-sm">{_html(a)}</div><div class="tk-val">{_html(b)}</div><div class="tk-sm">{_html(c)}</div></div>' for a, b, c in cells
+        ) + "</div>" + price_line(plan)
+    st.markdown(card(COLORS[summary["color"]], summary["action"], plain(summary["reason"]), extra=extra), unsafe_allow_html=True)
     table = "| Signal | Says | How it is used |\n|---|---|---|\n"
-    st.markdown(table + "\n".join("| " + " | ".join(row) + " |" for row in summary["rows"]))
+    st.markdown(table + "\n".join("| " + " | ".join(map(plain, row)) + " |" for row in summary["rows"]))
     next_step = summary["next_step"].replace("$", "\\$")
     st.markdown(f"**What to do next:** {next_step}")
-    for note in summary["notes"]:
-        st.markdown(f"⚠️ {note}")
+    st.markdown("\n".join(f"- {plain(note)}" for note in summary["notes"]).replace("$", "\\$"))

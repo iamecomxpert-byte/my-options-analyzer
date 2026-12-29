@@ -1,0 +1,7 @@
+# Colors for the dashboard. Nothing here affects data or decisions.
+[theme]
+base = "light"
+primaryColor = "#1f4e79"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f3f5f4"
+textColor = "#1b2422"

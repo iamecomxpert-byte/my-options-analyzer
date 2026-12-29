@@ -106,5 +106,25 @@ class SaturdayRows(unittest.TestCase):
         self.assertEqual(s.parse_saturday_rows([["other"]], "A")["status"], "error")
 
 
+class LookTest(unittest.TestCase):
+    PLAN = dict(stop=90.0, low=98.0, high=101.0, target=110.0, price=100.0)
+
+    def test_words_stay_and_emoji_go(self):
+        self.assertEqual(s.plain("⚠️ Changed since Saturday"), "Changed since Saturday")
+        self.assertEqual(s.plain("🟢 Dip BUY NOW, up to $250"), "Dip BUY NOW, up to $250")
+        self.assertEqual(s.factor_line("❌ RSI: high"), "- :red[Against]: RSI: high")
+
+    def test_price_line_shows_the_plan(self):
+        line = s.price_line(self.PLAN)
+        for text in ("Stop &#36;90.00", "Now &#36;100.00", "Target &#36;110.00", "left:50.0%"):
+            self.assertIn(text, line)
+
+    def test_price_outside_the_plan_stays_on_the_line(self):
+        self.assertIn("left:100.0%", s.price_line({**self.PLAN, "price": 120.0}))
+
+    def test_card_escapes_text(self):
+        self.assertIn("&lt;b&gt;", s.card("#000", "<b>"))
+
+
 if __name__ == "__main__":
     unittest.main()
