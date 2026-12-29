@@ -80,6 +80,23 @@ def send_summary_email(subject: str, html_body: str, text_body: str):
         server.sendmail(gmail_user, gmail_user, msg.as_string())
 
 
+def check_exit(trade):
+    """Compare one logged stock trade with its stop and target. Returns (price, alert or "")."""
+    hist = yf.Ticker(trade["ticker"]).history(period="5d").dropna(subset=["Close"])
+    price = float(hist["Close"].iloc[-1])
+    low = high = price
+    if trade["entered"] and "Low" in hist and "High" in hist:
+        # This job runs once a day, so also look for a level touched since the last run
+        recent = hist[[stamp.date() > trade["entered"] for stamp in hist.index]].tail(2)
+        low, high = min([price, *recent["Low"].dropna()]), max([price, *recent["High"].dropna()])
+    stop, target = trade["stop"], trade["target"]
+    if stop is not None and low <= stop:
+        return price, f"STOP HIT, your stop is ${stop:.2f}, the low was ${low:.2f} and the price is now ${price:.2f}"
+    if target is not None and high >= target:
+        return price, f"TARGET HIT, your target is ${target:.2f}, the high was ${high:.2f} and the price is now ${price:.2f}"
+    return price, ""
+
+
 # ---------- Main Tracker ----------
 def main():
     sheet = get_watchlist_sheet()
@@ -119,6 +136,9 @@ def main():
 
     evaluations = []
     exit_alerts = []
+    to_fix = []  # gaps that would make you miss an alert
+    entered_gaps = {}
+    watched = set()  # stocks whose stop and target are checked from the Watchlist tab
     almost_ready = []
     watchlist_summary = []
     updates = []
@@ -146,6 +166,10 @@ def main():
 
         # --- Case 1: Active/Entered position -> monitor Stop Loss & Target ---
         if status == "ENTERED":
+            if live_price is not None and active_stop is not None and active_target is not None:
+                watched.add(ticker)
+            else:
+                entered_gaps[ticker] = "no price today" if live_price is None else "no Active_Stop or Active_Target in the Watchlist tab"
             if live_price is not None:
                 if active_stop is not None and live_price <= active_stop:
                     exit_alerts.append(
@@ -231,6 +255,7 @@ def main():
             "Setup_Type": e["rec"].get("setup_type", ""),
             "Entry_Status": e["rec"].get("entry_status", ""),
             "Max_Hold_Days": e["rec"].get("max_hold_days") or "",
+            **trade_log.indicator_values(e["payload"], e["rec"]),
         }
         for e in shortlist + also_qualified + practice
     ]
@@ -242,21 +267,48 @@ def main():
             exit_alerts.append(f"{ticker}: TIME LIMIT, trade from {entered} held about {held} trading days")
     except Exception as exc:  # must not stop the email
         print(f"Could not check the time limit: {type(exc).__name__}")
-        watchlist_summary.append("The time limit on open trades could not be checked today.")
+        to_fix.append("The time limit on open trades could not be checked today, so check it yourself.")
 
     try:
         for ticker, expiry, days_left in trade_log.options_to_sell(
             sheet.spreadsheet, datetime.utcnow().date(), SELL_BEFORE_DAYS
         ):
-            if expiry is None:
-                watchlist_summary.append(f"{ticker} option: no Option_Expiry date in the sheet, so no sell reminder")
-            elif days_left < 0:
+            if days_left < 0:
                 exit_alerts.append(f"{ticker}: OPTION EXPIRED on {expiry}. Fill in its exit in the sheet")
             else:
                 exit_alerts.append(f"{ticker}: SELL OPTION, it expires on {expiry} ({days_left} days left)")
     except Exception as exc:  # must not stop the email
         print(f"Could not check option expiry dates: {type(exc).__name__}")
-        watchlist_summary.append("Option expiry dates could not be checked today, so check them yourself.")
+        to_fix.append("Option expiry dates could not be checked today, so check them yourself.")
+
+    # Stops and targets of the stock trades you logged in the Saturday_Signals tab
+    try:
+        logged = trade_log.open_trades(sheet.spreadsheet)
+    except Exception as exc:  # must not stop the email
+        print(f"Could not read the logged trades: {type(exc).__name__}")
+        logged = []
+        to_fix.append("Your logged trades could not be read today, so check their stops and targets yourself.")
+    for trade in logged:
+        ticker = trade["ticker"]
+        if trade["missing"]:
+            to_fix.append(f"{ticker}: fill in {', '.join(trade['missing'])} on its row in Saturday_Signals")
+        if trade["option"] or (ticker in watched and not trade["own_levels"]):
+            continue
+        try:
+            price, alert = check_exit(trade)
+        except Exception as exc:
+            print(f"Could not check a logged trade: {type(exc).__name__}")
+            to_fix.append(f"{ticker}: no price today, so check its stop and target yourself")
+            entered_gaps.pop(ticker, None)
+            continue
+        if trade["stop"] is not None and trade["target"] is not None:
+            entered_gaps.pop(ticker, None)
+        if alert:
+            exit_alerts.append(f"{ticker}: {alert}. Once sold, fill in its exit in the sheet")
+        else:
+            levels = [f"${v:.2f}" if v is not None else "missing" for v in (trade["stop"], trade["target"])]
+            watchlist_summary.insert(0, f"{ticker} [YOUR TRADE] — ${price:.2f} (watching stop {levels[0]}, target {levels[1]})")
+    to_fix += [f"{ticker}: {gap}, so its stop and target were not fully checked" for ticker, gap in entered_gaps.items()]
 
     # Write updates back to Watchlist in one request, because Google allows only about
     # 60 separate changes a minute
@@ -291,6 +343,8 @@ def main():
     subject = f"Daily Options Tracker Summary ({today_str})"
     if new_buys or exit_alerts:
         subject = f"[ACTION] {len(new_buys)} BUY / {len(exit_alerts)} EXIT — {subject}"
+    if to_fix:
+        subject = f"[{len(to_fix)} TO FIX] {subject}"
 
     def fmt_list(items, empty_msg):
         if not items:
@@ -302,6 +356,8 @@ def main():
     <p><b>VIX:</b> {vix:.1f}</p>
     <h3>🚨 Exit Alerts (Stop Loss / Target Hit / Time Limit / Option Expiry)</h3>
     <ul>{fmt_list(exit_alerts, "No exit triggers hit today.")}</ul>
+    <h3>⚠️ Fix These, or You May Miss an Alert</h3>
+    <ul>{fmt_list(to_fix, "Nothing to fix.")}</ul>
     <h3>🟢 Today's BUY List (up to {cfg.max_positions_per_week} new trades and ${cfg.weekly_budget:.0f} a week)</h3>
     <p>{limit_note}</p>
     <ul>{fmt_list(new_buys, "No BUY signals today.")}</ul>
@@ -319,6 +375,7 @@ def main():
     text_body = (
         f"Daily Options & Entry Tracker ({today_str}) | VIX: {vix:.1f}\n\n"
         f"EXIT ALERTS:\n" + ("\n".join(exit_alerts) or "None") + "\n\n"
+        f"FIX THESE, OR YOU MAY MISS AN ALERT:\n" + ("\n".join(to_fix) or "None") + "\n\n"
         f"TODAY'S BUY LIST:\n{limit_note}\n" + ("\n".join(new_buys) or "None") + "\n\n"
         f"ALSO QUALIFIED:\n" + ("\n".join(other_buys) or "None") + "\n\n"
         f"PRACTICE TRADES ($0, NO MONEY IN):\n" + ("\n".join(practice_buys) or "None") + "\n\n"

@@ -214,7 +214,7 @@ NAMES = ["T1", "T2", "ALM", "DIP", "AVO", "BAD"]
 
 
 class DailyEmail(unittest.TestCase):
-    def run_tracker(self, week_usage, options=()):
+    def run_tracker(self, week_usage, options=(), logged=lambda *_: [], prices=None):
         header = ["Ticker", "Active (Yes/No)", "Status", "Last_Signal", "Last_Alert_Date", "Active_Stop", "Active_Target"]
         sheet = FakeSheet(
             [header, ["OWN", "YES", "ENTERED", "", "", "60", "90"]]
@@ -225,11 +225,12 @@ class DailyEmail(unittest.TestCase):
         with mock.patch.object(daily_tracker, "get_watchlist_sheet", lambda: sheet), \
              mock.patch.object(daily_tracker, "evaluate_ticker", fake_evaluate), \
              mock.patch.object(daily_tracker, "fetch_market_context", lambda: (None, 16.0)), \
-             mock.patch.object(daily_tracker.yf, "Ticker", lambda t: mock.Mock(history=lambda period: PRICES)), \
+             mock.patch.object(daily_tracker.yf, "Ticker", lambda t: mock.Mock(history=lambda period: PRICES if prices is None else prices)), \
              mock.patch.object(log, "record_signals", lambda _, rows, source: recorded.extend(rows)), \
              mock.patch.object(log, "overdue_trades", lambda *_: [("SLOW", date(2026, 9, 1), 84)]), \
              mock.patch.object(log, "week_usage", week_usage), \
              mock.patch.object(log, "options_to_sell", lambda *_: options), \
+             mock.patch.object(log, "open_trades", logged), \
              mock.patch.object(daily_tracker, "send_summary_email", lambda *a: sent.append(a)):
             daily_tracker.main()
         subject, _, text = sent[0]
@@ -255,12 +256,49 @@ class DailyEmail(unittest.TestCase):
 
     def test_option_reminders(self):
         subject, text, _, _, _ = self.run_tracker(lambda *_: (0.0, 0, set()), [
-            ("GONE", date(2027, 1, 1), -3), ("SOON", date(2027, 1, 15), 11), ("BLANK", None, None),
+            ("GONE", date(2027, 1, 1), -3), ("SOON", date(2027, 1, 15), 11)
         ])
         self.assertIn("4 EXIT", subject)
         self.assertIn("GONE: OPTION EXPIRED on 2027-01-01", text)
         self.assertIn("SOON: SELL OPTION, it expires on 2027-01-15 (11 days left)", text)
-        self.assertIn("BLANK option: no Option_Expiry", text)
+
+    def test_logged_trades(self):
+        def trade(ticker, **changes):
+            return {"ticker": ticker, "option": False, "entered": date(2026, 12, 21), "stop": 40.0,
+                    "target": 70.0, "own_levels": False, "missing": [], **changes}
+
+        days = pd.to_datetime(["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"])
+        prices = pd.DataFrame({
+            "Close": [50.0] * 4, "Low": [20.0, 30.0, 44.0, 49.0], "High": [99.0, 90.0, 56.0, 51.0],
+        }, index=days)
+        logged = [
+            trade("QUIET"), trade("LOW", stop=45.0), trade("HIGH", target=55.0),
+            trade("TODAY", stop=45.0, entered=date(2026, 12, 24)),  # the low came before the purchase
+            trade("GAP", stop=None, missing=["My_Stop"]),
+            trade("OPT", option=True, stop=60.0, missing=["Option_Expiry"]),
+            trade("OWN", stop=60.0),  # already watched from the Watchlist tab
+        ]
+        subject, text, _, _, _ = self.run_tracker(lambda *_: (0.0, 0, set()), logged=lambda *_: logged, prices=prices)
+        exits, rest = text.split("FIX THESE")
+        fixes = rest.split("TODAY'S BUY LIST:")[0]
+        self.assertIn("LOW: STOP HIT, your stop is $45.00, the low was $44.00", exits)
+        self.assertIn("HIGH: TARGET HIT, your target is $55.00, the high was $56.00", exits)
+        self.assertEqual(exits.count("OWN:"), 1)
+        for name in ("QUIET:", "TODAY:", "GAP:", "OPT:"):
+            self.assertNotIn(name, exits)
+        self.assertIn("QUIET [YOUR TRADE] — $50.00 (watching stop $40.00, target $70.00)", text)
+        self.assertIn("GAP: fill in My_Stop", fixes)
+        self.assertIn("OPT: fill in Option_Expiry", fixes)
+        self.assertIn("[2 TO FIX] [ACTION]", subject)
+
+    def test_no_price_is_flagged(self):
+        logged = [{"ticker": "ABC", "option": False, "entered": date(2026, 12, 21), "stop": 40.0,
+                   "target": 70.0, "own_levels": False, "missing": []}]
+        subject, text, _, _, _ = self.run_tracker(
+            lambda *_: (0.0, 0, set()), logged=lambda *_: logged, prices=pd.DataFrame())
+        self.assertIn("ABC: no price today, so check its stop and target yourself", text)
+        self.assertIn("OWN: no price today", text)
+        self.assertIn("2 TO FIX", subject)
 
     def test_week_already_used(self):
         subject, _, buys, _, _ = self.run_tracker(lambda *_: (480.0, 2, set()))
@@ -278,7 +316,8 @@ class DailyEmail(unittest.TestCase):
         def broken(*_):
             raise RuntimeError("sheet down")
 
-        _, _, buys, _, _ = self.run_tracker(broken)
+        _, text, buys, _, _ = self.run_tracker(broken, logged=broken)
+        self.assertIn("Your logged trades could not be read today", text)
         self.assertIn("check your weekly limit yourself", buys)
         self.assertIn("DIP:", buys)
 
@@ -344,7 +383,50 @@ class OptionExpiry(unittest.TestCase):
         ws = mock.Mock(get_all_values=lambda **_: rows)
         with mock.patch.object(log, "open_signals_tab", lambda _: (ws, {n: i for i, n in enumerate(names)})):
             found = log.options_to_sell(None, date(2027, 1, 1), 30)
-        self.assertEqual(found, [("GONE", date(2026, 12, 31), -1), ("EDGE", date(2027, 1, 31), 30), ("BLANK", None, None)])
+        self.assertEqual(found, [("GONE", date(2026, 12, 31), -1), ("EDGE", date(2027, 1, 31), 30)])
+
+
+class OpenTrades(unittest.TestCase):
+    def test_levels_and_missing_details(self):
+        log = daily_tracker.trade_log
+        names = ["Ticker", "Stop_Loss", "Target_Price", *log.TRADE_COLUMNS]
+        full = {"Stop_Loss": 90, "Target_Price": 120, "Traded": "Yes", "Instrument": "Stock",
+                "Entry_Date": 46384, "Entry_Price": 100, "Quantity": 2}
+
+        def row(ticker, **changes):
+            cells = {**full, "Ticker": ticker, **changes}
+            return [cells.get(n, "") for n in names]
+
+        rows = [
+            names, row("PLAIN"), row("MINE", My_Stop=95, My_Target="$110"), row("TYPO", My_Stop="abc"),
+            row("HALF", Traded="", Entry_Date="", Quantity=""), row("CALL", Instrument="Call option"),
+            row("NONE", Stop_Loss="", Target_Price=""),
+            row("SOLD", Exit_Date=46385), row("NO", Traded="No"), ["IDEA", 90, 120],
+        ]
+        ws = mock.Mock(get_all_values=lambda **_: rows)
+        with mock.patch.object(log, "open_signals_tab", lambda _: (ws, {n: i for i, n in enumerate(names)})):
+            found = {t["ticker"]: t for t in log.open_trades(None)}
+        self.assertEqual({k: (t["stop"], t["target"], t["missing"]) for k, t in found.items()}, {
+            "PLAIN": (90.0, 120.0, []),
+            "MINE": (95.0, 110.0, []),
+            "TYPO": (90.0, 120.0, ["My_Stop"]),
+            "HALF": (90.0, 120.0, ["Traded", "Quantity", "Entry_Date"]),
+            "CALL": (90.0, 120.0, ["Option_Expiry"]),
+            "NONE": (None, None, ["My_Stop", "My_Target"]),
+        })
+
+
+class IndicatorValues(unittest.TestCase):
+    def test_blank_without_option_data(self):
+        payload = {"rsi": 50.0, "vix": 16.0, "pcr": 0.85, "iv_hv_spread": 0.0, "skew_pct": 0.0,
+                   "market_verdict": "BUY", "options_loaded": False}
+        values = daily_tracker.trade_log.indicator_values(payload, {"net_score": 3.0})
+        self.assertEqual((values["RSI"], values["VIX"]), (50.0, 16.0))
+        for name in ("Score", "IV_HV", "Put_Call", "Skew", "Verdict"):
+            self.assertEqual(values[name], "")
+        payload.update(options_loaded=True, pcr=0.6, iv_hv_spread=4.0)
+        values = daily_tracker.trade_log.indicator_values(payload, {"net_score": 3.0})
+        self.assertEqual((values["Score"], values["IV_HV"], values["Put_Call"], values["Skew"]), (3.0, 4.0, 0.6, 0.0))
 
 
 class FullPipeline(unittest.TestCase):

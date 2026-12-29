@@ -17,11 +17,15 @@ SIGNAL_COLUMNS = [
     "Run_Date", "Ticker", "Signal", "Alloc_USD", "Spot", "Entry_Low", "Entry_High",
     "Stop_Loss", "Target_Price", "Gate_Status", "Reason", "Setup_Type", "Source",
     "Entry_Status", "Max_Hold_Days",
+    # Kept only to learn later which indicators help. They don't decide a BUY.
+    "Score", "RSI", "Bollinger", "ATR_Pct", "Dist_200_Pct", "VIX", "Beta",
+    "IV_HV", "Put_Call", "Skew", "Verdict",
 ]
 # Filled in by you
 TRADE_COLUMNS = [
     "Traded", "Instrument", "Entry_Date", "Entry_Price", "Quantity",
     "Exit_Date", "Exit_Price", "Exit_Reason", "Option_Expiry",
+    "My_Stop", "My_Target",  # only needed when they differ from Stop_Loss and Target_Price
 ]
 # Worked out by the sheet
 RESULT_COLUMNS = ["Invested_USD", "PnL_USD", "PnL_Pct", "Result"]
@@ -279,11 +283,62 @@ def overdue_trades(spreadsheet, today, max_days):
     return overdue
 
 
-def options_to_sell(spreadsheet, today, days_before):
-    """Open options close to expiry, as (ticker, expiry date, days left), soonest first.
+def indicator_values(payload, rec):
+    """Indicator columns for one signal. Blank where a value is unknown or option data didn't load."""
+    options = payload.get("options_loaded", False)
+    # The engine uses exactly these numbers when one of the option values is missing
+    has_iv = options and (payload.get("iv_hv_spread") or payload.get("skew_pct"))
+    has_put_call = options and payload.get("pcr") != 0.85
+    values = {
+        "Score": rec.get("net_score") if options else None,
+        "RSI": payload.get("rsi"),
+        "Bollinger": payload.get("bollinger_pos"),
+        "ATR_Pct": payload.get("atr_pct"),
+        "Dist_200_Pct": payload.get("dist_sma_200_pct"),
+        "VIX": payload.get("vix"),
+        "Beta": payload.get("beta"),
+        "IV_HV": payload.get("iv_hv_spread") if has_iv else None,
+        "Put_Call": payload.get("pcr") if has_put_call else None,
+        "Skew": payload.get("skew_pct") if has_iv else None,
+        "Verdict": payload.get("market_verdict") if options else None,
+    }
+    return {name: "" if value is None else value for name, value in values.items()}
 
-    The date and days are None when you haven't filled in Option_Expiry.
-    """
+
+def open_trades(spreadsheet):
+    """Every trade you logged and haven't closed, with the details still missing from its row."""
+    ws, col = open_signals_tab(spreadsheet)
+    found = []
+    for row in ws.get_all_values(value_render_option="UNFORMATTED_VALUE")[1:]:
+        cell = {name: _get_cell(row, col[name]) for name in ("Ticker", "Stop_Loss", "Target_Price", *TRADE_COLUMNS)}
+        traded = str(cell["Traded"]).strip().upper()
+        started = traded == "YES" or (traded == "" and any(cell[name] != "" for name in TRADE_COLUMNS))
+        if not started or cell["Exit_Date"] != "" or cell["Exit_Price"] != "":
+            continue
+        trade = {
+            "ticker": str(cell["Ticker"]).strip().upper(),
+            "option": is_option(cell["Instrument"]),
+            "entered": to_date(cell["Entry_Date"]),
+            "stop": to_number(cell["My_Stop"]) or to_number(cell["Stop_Loss"]) or None,
+            "target": to_number(cell["My_Target"]) or to_number(cell["Target_Price"]) or None,
+            "own_levels": cell["My_Stop"] != "" or cell["My_Target"] != "",
+        }
+        missing = [name for name in ("Traded", "Instrument") if cell[name] == ""]
+        missing += [name for name in ("Entry_Price", "Quantity") if to_number(cell[name]) is None]
+        if trade["entered"] is None:
+            missing.append("Entry_Date")
+        if trade["option"]:
+            missing += ["Option_Expiry"] if to_date(cell["Option_Expiry"]) is None else []
+        else:
+            for name, key in (("My_Stop", "stop"), ("My_Target", "target")):
+                unreadable = cell[name] != "" and to_number(cell[name]) is None
+                missing += [name] if trade[key] is None or unreadable else []
+        found.append({**trade, "missing": missing})
+    return found
+
+
+def options_to_sell(spreadsheet, today, days_before):
+    """Open options close to expiry, as (ticker, expiry date, days left), soonest first."""
     ws, col = open_signals_tab(spreadsheet)
     found = []
     for row in ws.get_all_values(value_render_option="UNFORMATTED_VALUE")[1:]:
@@ -292,11 +347,9 @@ def options_to_sell(spreadsheet, today, days_before):
         if str(cell["Traded"]).strip().upper() != "YES" or not is_option(cell["Instrument"]) or not is_open:
             continue
         expiry = to_date(cell["Option_Expiry"])
-        if expiry is None:
-            found.append((cell["Ticker"], None, None))
-        elif (expiry - today).days <= days_before:
+        if expiry and (expiry - today).days <= days_before:
             found.append((cell["Ticker"], expiry, (expiry - today).days))
-    return sorted(found, key=lambda f: (f[1] is None, f[1] or today, f[0]))
+    return sorted(found, key=lambda f: (f[1], f[0]))
 
 
 def week_usage(spreadsheet, today):
