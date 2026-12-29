@@ -112,6 +112,11 @@ class Inputs(unittest.TestCase):
     def test_typed_tickers(self):
         self.assertEqual(dl.clean_tickers("nvda, msft NVDA;brk-b\nBF.B"), ["NVDA", "MSFT", "BRK-B", "BF.B"])
 
+    def test_default_list_survives_the_text_box(self):
+        self.assertEqual(len(dl.DEFAULT_TICKERS), 58)
+        self.assertEqual(dl.clean_tickers(", ".join(dl.DEFAULT_TICKERS)), dl.DEFAULT_TICKERS)
+        self.assertLessEqual(len(dl.DEFAULT_TICKERS), dl.MAX_TYPED)
+
     def test_watchlist(self):
         found = dl.parse_watchlist([
             ["Ticker", "Active (Yes/No)", "Status", "Active_Stop", "Active_Target"],
