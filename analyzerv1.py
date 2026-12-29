@@ -1031,6 +1031,24 @@ def get_interest_rate():
     except Exception:
         return 0.04
 
+NO_OPTIONS = (
+    "Yahoo isn't sending option dates for this stock right now, so the expiry list and option prices are missing. "
+    "This is usually temporary. Wait a few minutes, then click 'Analyze options structure' again."
+)
+
+def load_expiries(ticker, tries=3):
+    """Option expiry dates, or an empty list when Yahoo refuses. Yahoo often refuses once, so ask again."""
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(2)
+        try:
+            expiries = list(yf.Ticker(ticker).options)
+        except Exception:
+            expiries = []
+        if expiries:
+            return expiries
+    return []
+
 def days_until(expiry):
     return (pd.to_datetime(expiry).date() - datetime.now().date()).days
 
@@ -1708,6 +1726,8 @@ with st.sidebar:
     else:
         if fetch_btn:
             st.info("Loading expiries... Please wait a moment.")
+        elif st.session_state.price:
+            st.warning(NO_OPTIONS)
         else:
             st.info("Enter a ticker and click 'Analyze' to see option chains")
     
@@ -1763,8 +1783,7 @@ if fetch_btn:
             st.session_name = stock_info.get('longName', ticker_input) if stock_info else ticker_input
             st.session_state.stock_name = st.session_name
             
-            stock_obj = yf.Ticker(ticker_input)
-            all_expiries = list(stock_obj.options)
+            all_expiries = load_expiries(ticker_input)
             st.session_state.expiries = all_expiries
             
             # The Analysis tab opens on the expiry the option rules use, about a year out
@@ -1859,14 +1878,17 @@ with t_dashboard:
     mode_label = "PROXY_MODE (Neutral sentiment/PCR defaults)" if cfg.proxy_mode else "LIVE_CATALYSTS"
     st.caption(f"Run Mode: **{mode_label}** | Exit alarms required before entry.")
     
-    _has_ticker = bool(st.session_state.price and st.session_state.expiries)
+    _has_ticker = bool(st.session_state.price)
     with st.expander("My stocks today: one decision for every stock", expanded=not _has_ticker):
         show_my_stocks(cfg)
 
     # Only show dashboard if ticker data is available
-    if st.session_state.price and st.session_state.expiries:
+    if st.session_state.price:
         S = st.session_state.price
         st.header(f"{st.session_state.stock_name} ({st.session_state.current_ticker})")
+
+        if not st.session_state.expiries:
+            st.warning(NO_OPTIONS + " The stock decision below doesn't need them.")
 
         # Reserve the top of the page. It is filled in further down, once the final decision is known.
         summary_area = st.container()
@@ -1950,6 +1972,12 @@ with t_dashboard:
                     pc_ratio = float(_pcr_val)
             except Exception:
                 pc_ratio = 0.5
+
+        # Without option prices the figures above are neutral stand-ins, so they must not be shown as real
+        options_loaded = _opt_metrics.get("atm_iv") is not None
+        iv_text = f"{current_iv * 100:.1f}%" if options_loaded else "not available"
+        spread_text = f"{iv_hv_spread:.1f}%" if options_loaded else "not available"
+        pcr_text = f"{pc_ratio:.2f}" if options_loaded else "not available"
 
         # Ensure technicals, beta, skew, and earnings variables are always defined
         try:
@@ -2058,6 +2086,8 @@ with t_dashboard:
             st.caption(f"Confidence: {strict_confidence:.0f}%")
         with col_v2:
             stat("Weighted (six factors)", weighted_verdict, f"{weighted_confidence:.0f}% confidence")
+        if not options_loaded:
+            st.caption("Option prices didn't load, so IV/HV and skew count as neutral here.")
         st.caption(f"Factors: VIX 20%, RSI 15%, IV/HV 20%, Sentiment 20%, Skew 15%, Beta 10%")
 
 
@@ -2147,7 +2177,7 @@ with t_dashboard:
             },
             saturday=load_saturday_signal(st.session_state.current_ticker),
             missing=[] if evaluation else ["price history"],
-            options_loaded=_opt_metrics.get("atm_iv") is not None,
+            options_loaded=options_loaded,
         )
         summary_placeholder.empty()
         with summary_area:
@@ -2335,14 +2365,14 @@ TECHNICAL METRICS:
 - Trend: {st.session_state.trend}
 
 VOLATILITY METRICS:
-- Implied Volatility (IV): {current_iv_pct:.1f}%
+- Implied Volatility (IV): {iv_text}
 - Historical Volatility (HV): {current_hv:.1f}%
-- IV/HV Spread: {iv_hv_spread:.1f}%
+- IV/HV Spread: {spread_text}
 - Beta (vs SPY): {beta:.2f}
 - Term Structure: {term_structure if term_structure else "Neutral"}
 
 SENTIMENT METRICS:
-- Put/Call Ratio: {pc_ratio if pc_ratio else 0.5:.2f}
+- Put/Call Ratio: {pcr_text}
 - Market Verdict: {weighted_verdict} ({weighted_confidence:.0f}% confidence)
 
 {macro_context}
@@ -2447,7 +2477,10 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         
         st.subheader("Option pick")
         pick_date, option_pick = load_option_pick(st.session_state.current_ticker, S, st.session_state.expiries)
-        option_says, option_why = option_action(option_pick, strategy_summary["money_buy_now"], option_limit)
+        if st.session_state.expiries:
+            option_says, option_why = option_action(option_pick, strategy_summary["money_buy_now"], option_limit)
+        else:
+            option_says, option_why = "OPTION PRICES NOT AVAILABLE", NO_OPTIONS
         option_box = st.success if option_says.startswith("BUY") else st.warning
         option_box(f"**{option_says}.** {option_why}".replace("$", "\\$"))
         if option_pick:
@@ -2488,10 +2521,10 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         col_k5, col_k6, col_k7, col_k8 = st.columns(4)
         with col_k5:
             spread_status = "Fair" if -10 <= iv_hv_spread <= 10 else ("Expensive" if iv_hv_spread > 10 else "Cheap")
-            stat("IV/HV Spread", f"{iv_hv_spread:+.1f}%", spread_status)
+            stat("IV/HV Spread", *((f"{iv_hv_spread:+.1f}%", spread_status) if options_loaded else ("N/A", "Option prices didn't load")))
         with col_k6:
             skew_status = "Bullish" if skew > 0 else ("Bearish" if skew < 0 else "Neutral")
-            stat("Skew", f"{skew:+.1f}%", skew_status)
+            stat("Skew", *((f"{skew:+.1f}%", skew_status) if options_loaded else ("N/A", "Option prices didn't load")))
         with col_k7:
             if sentiment_data:
                 sentiment_color = "Bullish" if sentiment_score > 0.3 else ("Bearish" if sentiment_score < -0.3 else "Neutral")
@@ -2759,6 +2792,8 @@ with t_analysis:
         process_tier_strategy_in_analysis(sub_tabs[1], 0.45, 0.55, "Aggressive", st.session_state.get('tech_score', 0))
         process_tier_strategy_in_analysis(sub_tabs[2], 0.30, 0.40, "Speculative", st.session_state.get('tech_score', 0))
         
+    elif st.session_state.price:
+        st.warning(NO_OPTIONS)
     else:
         st.info("Enter a ticker in the sidebar and click 'Analyze options structure' to see the analysis.")
 
@@ -2881,6 +2916,8 @@ with t_quant:
                 st.warning("Option chain data unavailable for quant analysis")
         else:
             st.info("No expiries available. Analyze a ticker first.")
+    elif st.session_state.price:
+        st.warning(NO_OPTIONS)
     else:
         st.info("Analyze a ticker to see quant analytics")
 
@@ -3206,7 +3243,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                 st.session_state.initial_ai_message_sent = True
         
         # Send initial AI message if ticker is analyzed and not yet sent
-        if st.session_state.price and st.session_state.expiries:
+        if st.session_state.price:
             send_initial_ai_message()
         
         # Chat container
@@ -3219,7 +3256,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                     st.markdown(message["content"])
         
         # Chat input
-        if st.session_state.price and st.session_state.expiries:
+        if st.session_state.price:
             # Prepare stock metrics for context
             stock_metrics = {
                 "Price": f"${st.session_state.price:.2f}",
