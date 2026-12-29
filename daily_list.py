@@ -11,6 +11,7 @@ from datetime import date, timedelta
 import yfinance as yf
 
 from analysis_engine import BUY_WIN_RATE, evaluate_ticker, fetch_market_context, select_daily_list
+from strategy_summary import plain
 from trade_log import is_option, to_date, to_number
 
 # Used when the Watchlist sheet is not connected
@@ -249,11 +250,16 @@ def caution(rows: list[dict]) -> str:
 def as_table(rows: list[dict]) -> str:
     """A Markdown table for Streamlit."""
     def safe(text):
-        return str(text).replace("|", "/").replace("$", "\\$")
+        return plain(text).replace("|", "/").replace("$", "\\$")
+
+    def tone(row):
+        """Color only what needs attention: money BUYs, and a stock to avoid or sell."""
+        color = "red" if "STOP HIT" in row["label"] or row["rank"] == 6 else "green" if row["rank"] == 1 or "TARGET HIT" in row["label"] else None
+        return f":{color}[**{safe(row['label'])}**]" if color else safe(row["label"])
 
     lines = ["| Stock | Price | Decision | Loss at stop | Score | Why, or what to do |", "|---|---|---|---|---|---|"]
     for r in rows:
         price = f"${r['price']:.2f}" if r["price"] is not None else "–"
         loss = f"${r['loss']:.0f} on ${r['loss_on']:.0f}" if r.get("loss") else ""
-        lines.append(f"| **{safe(r['ticker'])}** | {safe(price)} | {safe(r['label'])} | {safe(loss)} | {r['score_text']} | {safe(r['note'])} |")
+        lines.append(f"| **{safe(r['ticker'])}** | {safe(price)} | {tone(r)} | {safe(loss)} | {r['score_text']} | {safe(r['note'])} |")
     return "\n".join(lines)
