@@ -13,7 +13,13 @@ import yfinance as yf
 from analysis_engine import BUY_WIN_RATE, evaluate_ticker, fetch_market_context, select_daily_list
 from trade_log import is_option, to_date, to_number
 
-DEFAULT_TICKERS = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "PLTR"]
+# Used when the Watchlist sheet is not connected
+DEFAULT_TICKERS = (
+    "AAPL NVDA NBIS CRWV SNDK TSM BKNG PLTR KTOS MSFT GLW SHOP HOOD INTC AVGO "
+    "LLY UNH JNJ ABT AMGN MRK JPM V MA GS PGR BRK-B WMT COST PG "
+    "KO PEP CAT GE HON WM EMR XOM CVX COP NEE SO DUK ECL SHW "
+    "GOOGL META NFLX DIS AMZN HD LOW MCD AMD TXN QCOM CRM ORCL"
+).split()
 MAX_TYPED = 100  # a limit for typed text only; the Watchlist sheet is always checked in full
 MAX_REASONS = 2
 SETUP_NAMES = {"TREND": "Trend", "DIP": "Dip"}
