@@ -1439,7 +1439,8 @@ def get_ai_research(ticker):
     cache_key = f"news_sentiment_{ticker}"
     cached_response = st.session_state.ai_cache.get(cache_key)
     if cached_response:
-        return cached_response
+        result, st.session_state.current_sentiment = cached_response
+        return result
     
     news_articles = fetch_news_finnhub(ticker)
     if not news_articles:
@@ -1522,7 +1523,7 @@ def get_ai_research(ticker):
             for i, item in enumerate(news_articles[:5]):
                 result += f"**{i+1}. {item['title']}**  \n📌 {item['publisher']} | 🕐 {item['datetime']}\n\n"
         
-        st.session_state.ai_cache.set(cache_key, result)
+        st.session_state.ai_cache.set(cache_key, (result, sentiment_data))
         st.session_state.current_sentiment = sentiment_data
         
         return result
@@ -1717,6 +1718,7 @@ with st.sidebar:
 # --- DATA FETCHING & GLOBAL SCANS (Analysis Tab) ---
 if fetch_btn:
     st.session_state.current_ticker = ticker_input
+    st.session_state.current_sentiment = None  # never use one stock's news score for another
     st.session_state.ai_brief = "" 
     st.session_state.last_selected_expiry = None
     st.session_state.data_fetched = True
@@ -2070,8 +2072,8 @@ with t_dashboard:
         upcoming_earnings = get_upcoming_earnings(st.session_state.current_ticker, days_ahead=10)
 
         if upcoming_earnings:
-            days_until = upcoming_earnings.get('days_until', 0)
-            days_text = "today" if days_until == 0 else f"in {days_until} day{'s' if days_until != 1 else ''}"
+            earnings_in = upcoming_earnings.get('days_until', 0)  # don't reuse the name of the days_until() function
+            days_text = "today" if earnings_in == 0 else f"in {earnings_in} day{'s' if earnings_in != 1 else ''}"
             st.warning(f"🔴 **{st.session_state.current_ticker} reports earnings {days_text}.** The price can move sharply.")
         elif earnings_date is None:
             st.info("No earnings date was found. Check it yourself before buying.")
@@ -2336,8 +2338,8 @@ MACRO CONTEXT:
                 # Add earnings event
                 earnings_event = get_upcoming_earnings(st.session_state.current_ticker, days_ahead=10)
                 if earnings_event:
-                    days_until = earnings_event.get('days_until', 0)
-                    events_context += f"- EARNINGS for {st.session_state.current_ticker}: {days_until} days away (HIGH impact)\n"
+                    earnings_in = earnings_event.get('days_until', 0)
+                    events_context += f"- EARNINGS for {st.session_state.current_ticker}: {earnings_in} days away (HIGH impact)\n"
 
                 # Build the enhanced AI prompt
                 ai_prompt = f"""
@@ -2623,8 +2625,9 @@ with t_analysis:
                     mid = (row['bid'] + row['ask']) / 2 if row['bid'] > 0 else row['lastPrice']
                     if mid <= 0 or row['impliedVolatility'] <= 0: continue
                     
-                    volume = row.get('volume', 0)
-                    open_interest = row.get('openInterest', 0)
+                    # Yahoo leaves these blank when nothing has traded, which means zero
+                    volume = int(row['volume']) if pd.notna(row.get('volume')) else 0
+                    open_interest = int(row['openInterest']) if pd.notna(row.get('openInterest')) else 0
                     bid = row.get('bid', 0)
                     ask = row.get('ask', 0)
                     spread = (ask - bid) if ask > 0 and bid > 0 else 0
