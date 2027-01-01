@@ -4,6 +4,7 @@ import smtplib
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from html import escape
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -11,6 +12,7 @@ from google.oauth2.service_account import Credentials
 import buy_news
 import trade_log
 from analysis_engine import AnalyzerConfig, evaluate_ticker, fetch_market_context, select_daily_list
+from market_note import market_line
 
 
 def get_sheet_client():
@@ -231,6 +233,7 @@ def main():
 
     html_body = f"""
     <h2>Saturday Signals Digest ({run_date})</h2>
+    <p><b>{escape(market_line(spy_returns))}</b></p>
     <p><b>VIX:</b> {vix:.1f} | <b>Weekly Budget:</b> ${cfg.weekly_budget:.0f}</p>
     <p>{news_note}</p>
     {html_table("🟢 BUY List", buy_rows)}
@@ -242,7 +245,7 @@ def main():
     <p><i>Reminder: Always set stop-loss and profit-booking alarms immediately upon entering a position.</i></p>
     """
 
-    text_lines = [f"Saturday Signals Digest ({run_date}) | VIX: {vix:.1f}", "", "BUY CANDIDATES:"]
+    text_lines = [f"Saturday Signals Digest ({run_date}) | VIX: {vix:.1f}", market_line(spy_returns), "", "BUY CANDIDATES:"]
     if news_note:
         text_lines.append(news_note)
     for r in buy_rows:

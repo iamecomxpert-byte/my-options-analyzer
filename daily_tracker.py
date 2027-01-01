@@ -4,6 +4,7 @@ import smtplib
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from html import escape
 
 import gspread
 import yfinance as yf
@@ -12,6 +13,7 @@ from google.oauth2.service_account import Credentials
 import buy_news
 import practice_results
 import trade_log
+from market_note import market_line
 from option_value import SELL_BEFORE_DAYS
 from analysis_engine import (
     MAX_HOLD_DAYS,
@@ -362,6 +364,7 @@ def main():
     news_note = buy_news.NEWS_NOTE if shortlist or also_qualified else ""
     html_body = f"""
     <h2>Daily Options &amp; Entry Tracker ({today_str})</h2>
+    <p><b>{escape(market_line(spy_returns))}</b></p>
     <p><b>VIX:</b> {vix:.1f}</p>
     <h3>🚨 Exit Alerts (Stop Loss / Target Hit / Time Limit / Option Expiry)</h3>
     <ul>{fmt_list(exit_alerts, "No exit triggers hit today.")}</ul>
@@ -382,7 +385,7 @@ def main():
     """
 
     text_body = (
-        f"Daily Options & Entry Tracker ({today_str}) | VIX: {vix:.1f}\n\n"
+        f"Daily Options & Entry Tracker ({today_str}) | VIX: {vix:.1f}\n{market_line(spy_returns)}\n\n"
         f"EXIT ALERTS:\n" + ("\n".join(exit_alerts) or "None") + "\n\n"
         f"FIX THESE, OR YOU MAY MISS AN ALERT:\n" + ("\n".join(to_fix) or "None") + "\n\n"
         f"TODAY'S BUY LIST:\n{limit_note} {news_note}\n" + ("\n".join(with_news(new_buys, new_news, buy_news.news_text)) or "None") + "\n\n"

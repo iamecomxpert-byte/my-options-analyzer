@@ -10,6 +10,7 @@ from gspread.utils import a1_to_rowcol
 import analysis_engine as ae
 import daily_tracker
 import saturday_signals
+from market_note import market_line
 
 CFG = ae.AnalyzerConfig()
 
@@ -108,6 +109,13 @@ class DecisionRules(unittest.TestCase):
 
 
 class InputRules(unittest.TestCase):
+    def test_market_line(self):
+        rising, falling = pd.Series([0.001] * 250), pd.Series([-0.001] * 250)
+        self.assertRegex(market_line(rising), r"^S&P 500: \d+\.\d% above .*BUYs are allowed")
+        self.assertRegex(market_line(falling), r"^S&P 500: \d+\.\d% below .*no stock can be a BUY")
+        self.assertIn("less than 0.1% below", market_line(pd.Series([0.0] * 250)))
+        self.assertIn("could not be checked", market_line(None))
+
     def test_market_is_up(self):
         self.assertIs(ae.market_is_up(pd.Series([0.001] * 250)), True)
         self.assertIs(ae.market_is_up(pd.Series([-0.001] * 250)), False)
@@ -247,6 +255,7 @@ class DailyEmail(unittest.TestCase):
             [("DIP", 250.0, "DIP"), ("T2", 250.0, "TREND"), ("T1", 0.0, "TREND")],
         )
         self.assertIn("2 BUY / 2 EXIT", subject)
+        self.assertIn("S&P 500:", text.split("EXIT ALERTS:")[0])
         self.assertIn("This week so far: 0 of 2 trades, $0 of $500.", buys)
         self.assertIn("DIP: 🟢 DIP BUY | BUY NOW | $250", buys)
         self.assertIn("Close after 90 trading days", buys)

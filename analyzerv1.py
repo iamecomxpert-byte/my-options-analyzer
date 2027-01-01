@@ -24,6 +24,7 @@ from daily_list import (
 from strategy_summary import (
     COLORS, INK, STYLE, build_summary, card, factor_line, parse_saturday_rows, plain, read_sheet_values, render_summary,
 )
+from market_note import market_line
 from analysis_engine import (
     AnalyzerConfig,
     evaluate_ticker,
@@ -297,46 +298,6 @@ def calculate_hv(df, period=20):
     except Exception:
         return 0.0
 
-def calculate_dynamic_targets(stock_price, option_price, delta, gamma, theta, days=5, target_gain_pct=0.50):
-    try:
-        target_option = option_price * (1 + target_gain_pct)
-        target_gain = target_option - option_price
-        
-        a = 0.5 * gamma
-        b = delta
-        c = (theta * days) - target_gain
-        
-        if a != 0:
-            discriminant = b**2 - 4*a*c
-            if discriminant >= 0:
-                delta_S = (-b + np.sqrt(discriminant)) / (2*a)
-                target_stock = stock_price + delta_S
-            else:
-                target_stock = stock_price + (target_gain / delta) if delta > 0 else stock_price * 1.05
-        else:
-            target_stock = stock_price + (target_gain / delta) if delta > 0 else stock_price * 1.05
-        
-        stop_option = option_price * 0.75
-        stop_gain = stop_option - option_price
-        c_stop = (theta * days) - stop_gain
-        
-        if a != 0:
-            disc_stop = b**2 - 4*a*c_stop
-            if disc_stop >= 0:
-                delta_S_stop = (-b + np.sqrt(disc_stop)) / (2*a)
-                stop_stock = stock_price + delta_S_stop
-            else:
-                stop_stock = stock_price * 0.97
-        else:
-            stop_stock = stock_price + (stop_gain / delta) if delta > 0 else stock_price * 0.97
-        
-        return max(target_stock, stock_price * 1.01), max(stop_stock, stock_price * 0.90)
-    except Exception:
-        return stock_price * 1.05, stock_price * 0.95
-
-# ========================
-# NEW FORECASTING FUNCTIONS (Phase 5.5)
-# ========================
 
 def forecast_5day_price(current_option_price, stock_price, strike, delta, gamma, theta, vega, current_iv, forecast_iv_change=0, days=5, expected_stock_move_pct=0.03):
     """
@@ -888,55 +849,6 @@ def calculate_term_structure(ticker, expiries):
         return term_data, structure
     return term_data, "Insufficient data"
 
-def calculate_max_pain(calls_df, puts_df, strikes):
-    try:
-        spot = st.session_state.get('price')
-        if spot is None or spot <= 0:
-            return None
-        if calls_df is None or calls_df.empty or puts_df is None or puts_df.empty:
-            return None
-
-        low_band = spot * 0.5
-        high_band = spot * 1.5
-        valid_strikes = [
-            s for s in strikes
-            if s is not None and pd.notna(s) and float(s) > 0 and low_band <= float(s) <= high_band
-        ]
-        if not valid_strikes:
-            return None
-
-        calls_valid = calls_df[calls_df['strike'].between(low_band, high_band)]
-        puts_valid = puts_df[puts_df['strike'].between(low_band, high_band)]
-        if calls_valid.empty and puts_valid.empty:
-            return None
-
-        max_pain = None
-        min_pain_value = float('inf')
-
-        for strike in valid_strikes:
-            call_pain = 0.0
-            put_pain = 0.0
-
-            call_matches = calls_valid[calls_valid['strike'] == strike]
-            if not call_matches.empty and 'openInterest' in call_matches.columns:
-                call_oi = float(call_matches['openInterest'].fillna(0).iloc[0])
-                if call_oi > 0:
-                    call_pain = call_oi * max(0.0, spot - float(strike)) / 100.0
-
-            put_matches = puts_valid[puts_valid['strike'] == strike]
-            if not put_matches.empty and 'openInterest' in put_matches.columns:
-                put_oi = float(put_matches['openInterest'].fillna(0).iloc[0])
-                if put_oi > 0:
-                    put_pain = put_oi * max(0.0, float(strike) - spot) / 100.0
-
-            total_pain = call_pain + put_pain
-            if total_pain < min_pain_value:
-                min_pain_value = total_pain
-                max_pain = float(strike)
-
-        return max_pain
-    except Exception:
-        return None
 
 def get_vix():
     try:
@@ -1199,50 +1111,7 @@ def calculate_path_expectation(rsi, sentiment_score, atr_trend, vix_trend):
     else:
         return "Gradual rise", "Mixed signals - expect slower appreciation"
 
-def estimate_pullback_entry(current_price, atr_pct, rsi, sentiment_score, curr_indicators, max_pain=None):
-    """
-    Estimate optimal entry price during pullback based on multiple technical factors
-    """
-    # Pullback magnitude based on RSI
-    if 40 <= rsi <= 45:  # Lower RSI = deeper pullback likely
-        pullback_pct = atr_pct * 1.5  # 1.5x ATR for deeper pullback
-        confidence = "Medium-High"
-    elif 45 < rsi <= 50:  # Mid-range RSI
-        pullback_pct = atr_pct * 1.0  # 1x ATR
-        confidence = "High"
-    else:  # 50-55 RSI
-        pullback_pct = atr_pct * 0.7  # 0.7x ATR for shallow pullback
-        confidence = "Medium"
-    
-    # Sentiment adjustment (stronger sentiment = shallower pullback)
-    if sentiment_score > 0.5:
-        pullback_pct = pullback_pct * 0.7  # Shallow pullback
-        sentiment_effect = "Strong bullish sentiment limiting downside"
-    elif sentiment_score > 0.2:
-        pullback_pct = pullback_pct * 0.85  # Mild pullback
-        sentiment_effect = "Positive sentiment providing support"
-    else:
-        sentiment_effect = "Neutral sentiment - technical pullback expected"
-    
-    estimated_entry = current_price * (1 - pullback_pct / 100)
-    
-    # Get technical levels
-    lower_band = curr_indicators['lower']
-    middle_band = curr_indicators['sma20']
-    
-    return {
-        'estimated_entry': round(estimated_entry, 2),
-        'pullback_percent': round(pullback_pct, 1),
-        'confidence': confidence,
-        'sentiment_effect': sentiment_effect,
-        'technical_levels': {
-            'sma20_support': round(middle_band, 2),
-            'lower_bb_support': round(lower_band, 2),
-            'max_pain_support': round(max_pain, 2) if max_pain and max_pain < current_price else None
-        }
-    }
-
-def get_pullback_entry_recommendation(current_price, hist_data, max_pain, rsi, sentiment_score, atr_pct):
+def get_pullback_entry_recommendation(current_price, hist_data, rsi, sentiment_score, atr_pct):
     """
     Generate complete pullback entry recommendation with trend awareness
     """
@@ -1281,7 +1150,6 @@ def get_pullback_entry_recommendation(current_price, hist_data, max_pain, rsi, s
         bollinger_entry = curr_indicators['lower']
     
     sma_entry = curr_indicators['sma20']
-    max_pain_entry = max_pain if max_pain and max_pain < current_price else None
     
     # Calculate ATR-based entry with trend factor
     atr_entry = current_price * (1 - (atr_pct * trend_factor) / 100)
@@ -1307,13 +1175,8 @@ def get_pullback_entry_recommendation(current_price, hist_data, max_pain, rsi, s
     entries.append(sma_entry)
     weights.append(sma_weight)
     
-    # Max Pain entry (if available)
-    if max_pain_entry:
-        entries.append(max_pain_entry)
-        weights.append(0.2)
-    else:
-        # Normalize weights if no max pain
-        weights = [w/sum(weights) for w in weights]
+    # Make the weights add up to 1
+    weights = [w/sum(weights) for w in weights]
     
     # Calculate weighted average
     weighted_entry = sum(e * w for e, w in zip(entries, weights))
@@ -1374,7 +1237,7 @@ def get_pullback_entry_recommendation(current_price, hist_data, max_pain, rsi, s
         'support_levels': {
             'first_support': round(sma_entry, 2),
             'second_support': round(curr_indicators['lower'], 2),
-            'deep_support': round(max_pain_entry, 2) if max_pain_entry else round(curr_indicators['lower'] * 0.97, 2)
+            'deep_support': round(curr_indicators['lower'] * 0.97, 2)
         },
         'estimated_pullback_pct': round(actual_pullback_pct, 1),
         'estimated_days_to_pullback': estimated_days,
@@ -1878,6 +1741,12 @@ with t_dashboard:
     mode_label = "PROXY_MODE (Neutral sentiment/PCR defaults)" if cfg.proxy_mode else "LIVE_CATALYSTS"
     st.caption(f"Run Mode: **{mode_label}** | Exit alarms required before entry.")
     
+    try:
+        _spy_returns = get_cached_market_context()[0]
+    except Exception:  # Yahoo refused, and the rest of the page must still load
+        _spy_returns = None
+    st.markdown(f"**{market_line(_spy_returns)}**")
+
     _has_ticker = bool(st.session_state.price)
     with st.expander("My stocks today: one decision for every stock", expanded=not _has_ticker):
         show_my_stocks(cfg)
@@ -2431,22 +2300,12 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         if is_pullback_scenario:
             st.divider()
             st.subheader("Possible pullback levels")
-            st.caption("For reference only, based on ATR, RSI, Bollinger Bands and Max Pain. For what to do, follow the Strategy Summary at the top of this page.")
+            st.caption("For reference only, based on ATR, RSI and Bollinger Bands. For what to do, follow the Strategy Summary at the top of this page.")
             
             curr_indicators, _ = get_technicals(hist_data)
             
-            max_pain_value = None
-            if current_expiry:
-                try:
-                    calls_df, puts_df = get_cached_option_chain(st.session_state.current_ticker, current_expiry)
-                    if calls_df is not None and not calls_df.empty:
-                        strikes = sorted(calls_df['strike'].unique())
-                        max_pain_value = calculate_max_pain(calls_df, puts_df, strikes)
-                except:
-                    pass
-            
             pullback_data = get_pullback_entry_recommendation(
-                S, hist_data, max_pain_value, rsi_val, sentiment_score, atr_pct
+                S, hist_data, rsi_val, sentiment_score, atr_pct
             )
             
             col_e1, col_e2, col_e3 = st.columns(3)
@@ -2469,7 +2328,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                 st.write(f"1st Support (SMA20): ${pullback_data['support_levels']['first_support']:.2f}")
                 st.write(f"2nd Support (Lower BB): ${pullback_data['support_levels']['second_support']:.2f}")
                 if pullback_data['support_levels']['deep_support']:
-                    st.write(f"3rd Support (Max Pain): ${pullback_data['support_levels']['deep_support']:.2f}")
+                    st.write(f"3rd Support (3% under the lower BB): ${pullback_data['support_levels']['deep_support']:.2f}")
             
             st.caption(f"Sentiment Context: {pullback_data['sentiment_text']}")
 
@@ -2841,31 +2700,10 @@ with t_quant:
                 
                 st.divider()
                 
-                st.subheader("Dynamic target calculator (50% in 5 days)")
-                
                 atm_idx = (calls_df['strike'] - S).abs().argsort()[:1]
                 selected_strike = calls_df.iloc[atm_idx]['strike'].values[0]
                 selected_row = calls_df[calls_df['strike'] == selected_strike].iloc[0]
                 
-                option_price = (selected_row['bid'] + selected_row['ask']) / 2 if selected_row['bid'] > 0 else selected_row['lastPrice']
-                days_to_expiry = (pd.to_datetime(current_expiry).date() - datetime.now().date()).days
-                T_years = max(days_to_expiry, 1) / 365
-                d, g, theta, v = calculate_greeks(S, selected_strike, T_years, 0.05, selected_row['impliedVolatility'])
-                
-                target_stock, stop_stock = calculate_dynamic_targets(S, option_price, d, g, theta, days=5, target_gain_pct=0.50)
-                
-                col_d1, col_d2, col_d3 = st.columns(3)
-                with col_d1:
-                    st.metric("Current Stock Price", f"${S:.2f}")
-                    st.metric("ATM Strike", f"${selected_strike:.2f}")
-                with col_d2:
-                    stat("Target Stock Price", f"${target_stock:.2f}", f"${target_stock - S:.2f} from today's price")
-                    stat("Stop Stock Price", f"${stop_stock:.2f}", f"${stop_stock - S:.2f} from today's price")
-                with col_d3:
-                    st.metric("Required Move %", f"{((target_stock - S)/S)*100:.1f}%")
-                    st.caption(f"Delta: {d:.3f} | Gamma: {g:.4f}")
-                
-                st.divider()
                 st.subheader("Volatility analysis")
                 
                 hv = calculate_hv(st.session_state.hist_data)
@@ -2897,21 +2735,6 @@ with t_quant:
                     st.caption("Upward slope (Contango) = Normal | Downward slope (Backwardation) = Market stress")
                 else:
                     st.info("Insufficient data for term structure")
-                
-                st.divider()
-                st.subheader("Max Pain analysis")
-                
-                strikes = sorted(calls_df['strike'].unique())
-                max_pain = calculate_max_pain(calls_df, puts_df, strikes)
-                if max_pain:
-                    st.metric("Max Pain Strike", f"${max_pain:.2f}")
-                    if max_pain < S:
-                        st.caption(f"Max pain is ${S - max_pain:.2f} below current price - Potential downward pull")
-                    else:
-                        st.caption(f"Max pain is ${max_pain - S:.2f} above current price - Potential upward pull")
-                else:
-                    st.info("Max pain calculation unavailable")
-                
             else:
                 st.warning("Option chain data unavailable for quant analysis")
         else:
@@ -3366,11 +3189,9 @@ with t_edu:
     st.markdown("""
     | Indicator | What It Measures | How To Use |
     |-----------|------------------|------------|
-    | **Dynamic Target** | Stock price needed for 50% option gain in 5 days | Uses Gamma/Theta math - more accurate than fixed targets |
     | **IV/HV Spread** | Implied vs Historical Volatility | IV > HV = expensive options; IV < HV = cheap options |
     | **Put/Call Skew** | Difference in put vs call IV | Positive skew = bullish bias; Negative skew = bearish bias |
     | **Term Structure** | IV across different expiries | Contango (upward) = normal; Backwardation (downward) = market stress |
-    | **Max Pain** | Strike where option writers profit most | Acts as gravitational price target |
     """)
     
     st.divider()
@@ -3423,41 +3244,6 @@ with t_edu:
     """)
     
     st.divider()
-    
-    st.subheader("Complete trade decision framework")
-    st.markdown("""
-    **Step 1: Check the Option Pick** - The Dashboard shows one option and whether to buy it
-    
-    **Step 2: Use Workspace Adjuster** - Select any expiry to analyze specific contracts
-    
-    **Step 3: Liquidity Filter (MANDATORY)**
-    - [ ] Volume > 50 (preferably > 200)
-    - [ ] Open Interest > 500
-    - [ ] Spread < 5% (preferably < 3%)
-    
-    **Step 4: Strategy Match**
-    - [ ] Delta matches your risk profile
-    - [ ] Days to expiry matches your target timeframe
-    
-    **Step 5: Technical Confirmation**
-    - [ ] RSI between 30-70 (not overbought/oversold)
-    - [ ] ATR sufficient for target (target move > 2x ATR)
-    - [ ] 8 EMA > 20 EMA (bullish)
-    
-    **Step 6: Quant Confirmation**
-    - [ ] IV/HV spread not excessive (>10% expensive)
-    - [ ] Skew aligns with directional bias
-    - [ ] Gamma/Theta ratio > 1.0 (for aggressive targets)
-    
-    **Step 7: Math Confirmation**
-    - [ ] Composite Score > 55
-    - [ ] You can afford to lose the whole cost of the contract
-    
-    **Step 8: Trade Management Plan**
-    - [ ] Dynamic target calculated
-    - [ ] Sell-by date in your calendar, 30 days before expiry
-    - [ ] No stop on the option, so only pay what you can lose
-    """)
     
     st.warning("""
     **Remember:** No indicator is perfect. Always size positions appropriately 
