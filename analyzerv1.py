@@ -24,6 +24,7 @@ from daily_list import (
 from strategy_summary import (
     COLORS, INK, STYLE, build_summary, card, factor_line, parse_saturday_rows, plain, read_sheet_values, render_summary,
 )
+from volume_profile import show_volume_profile
 from analysis_engine import (
     AnalyzerConfig,
     evaluate_ticker,
@@ -2139,6 +2140,7 @@ with t_dashboard:
             "Close price with EMA8, EMA20"
             + (", and Bollinger Bands (Upper/Lower)" if show_bb else " (toggle checkbox for Bollinger Bands)")
         )
+        show_volume_profile(st.session_state.current_ticker, S, hist_data)  # information only
 
         # ============================================================
         # TRADING DECISION FRAMEWORK (Enhanced Robust Logic)
