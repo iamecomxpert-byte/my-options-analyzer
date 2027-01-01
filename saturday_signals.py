@@ -8,6 +8,7 @@ from email.mime.text import MIMEText
 import gspread
 from google.oauth2.service_account import Credentials
 
+import buy_news
 import trade_log
 from analysis_engine import AnalyzerConfig, evaluate_ticker, fetch_market_context, select_daily_list
 
@@ -195,6 +196,9 @@ def main():
     buy_rows = [r for r in signal_rows if r["Alloc_USD"] > 0]
     other_rows = [r for r in signal_rows if r["bucket"] == "BUY" and r["Alloc_USD"] <= 0 and not r.get("practice")]
     practice_rows = [r for r in signal_rows if r.get("practice")]
+    # Headlines are for the email only. They don't change a decision and aren't written to the sheet.
+    headlines = buy_news.fetch_headlines([r["Ticker"] for r in buy_rows + other_rows])
+    news_note = buy_news.NEWS_NOTE if headlines else ""
     almost_rows = [r for r in signal_rows if r["bucket"] == "ALMOST"]
     watch_rows = [r for r in signal_rows if r["bucket"] not in ("BUY", "ALMOST")]
 
@@ -217,16 +221,18 @@ def main():
             return "<tr><td colspan='6'>None</td></tr>"
         out = []
         for r in items:
+            news = buy_news.news_html(headlines[r["Ticker"]]) if r["Ticker"] in headlines else ""
             out.append(
                 f"<tr><td><b>{r['Ticker']}</b></td><td>{r['Signal']}</td>"
                 f"<td>${r['Alloc_USD']:.0f}</td><td>{r['Entry_Low']}-{r['Entry_High']}</td>"
-                f"<td>{r['Stop_Loss']}</td><td>{r['Reason']}</td></tr>"
+                f"<td>{r['Stop_Loss']}</td><td>{r['Reason']}{news}</td></tr>"
             )
         return "".join(out)
 
     html_body = f"""
     <h2>Saturday Signals Digest ({run_date})</h2>
     <p><b>VIX:</b> {vix:.1f} | <b>Weekly Budget:</b> ${cfg.weekly_budget:.0f}</p>
+    <p>{news_note}</p>
     {html_table("🟢 BUY List", buy_rows)}
     {html_table("🟢 Also Qualified", other_rows)}
     {html_table("🔵 Practice Trades ($0, no money in)", practice_rows)}
@@ -237,15 +243,22 @@ def main():
     """
 
     text_lines = [f"Saturday Signals Digest ({run_date}) | VIX: {vix:.1f}", "", "BUY CANDIDATES:"]
+    if news_note:
+        text_lines.append(news_note)
     for r in buy_rows:
         text_lines.append(
             f"- {r['Ticker']}: {r['Signal']} | ${r['Alloc_USD']:.0f} | Entry {r['Entry_Low']}-{r['Entry_High']} | Stop {r['Stop_Loss']} | {r['Reason']}"
+            + buy_news.news_text(headlines[r["Ticker"]])
         )
     if not buy_rows:
         text_lines.append("- None")
     for title, items in (("ALSO QUALIFIED", other_rows), ("PRACTICE TRADES", practice_rows), ("ALMOST READY", almost_rows), ("WATCH / AVOID", watch_rows)):
         text_lines.extend(["", f"{title}:"])
-        text_lines.extend(f"- {r['Ticker']}: {r['Signal']} | {r['Reason']}" for r in items)
+        text_lines.extend(
+            f"- {r['Ticker']}: {r['Signal']} | {r['Reason']}"
+            + (buy_news.news_text(headlines[r["Ticker"]]) if r["Ticker"] in headlines else "")
+            for r in items
+        )
         if not items:
             text_lines.append("- None")
     text_lines.extend(["", "Prices are Friday's close. Check Monday's daily email before you buy."])

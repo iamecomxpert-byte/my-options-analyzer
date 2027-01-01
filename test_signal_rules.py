@@ -214,6 +214,8 @@ NAMES = ["T1", "T2", "ALM", "DIP", "AVO", "BAD"]
 
 
 class DailyEmail(unittest.TestCase):
+    search = staticmethod(lambda *_, **__: mock.Mock(news=[]))
+
     def run_tracker(self, week_usage, options=(), logged=lambda *_: [], prices=None):
         header = ["Ticker", "Active (Yes/No)", "Status", "Last_Signal", "Last_Alert_Date", "Active_Stop", "Active_Target"]
         sheet = FakeSheet(
@@ -231,9 +233,10 @@ class DailyEmail(unittest.TestCase):
              mock.patch.object(log, "week_usage", week_usage), \
              mock.patch.object(log, "options_to_sell", lambda *_: options), \
              mock.patch.object(log, "open_trades", logged), \
+             mock.patch.object(daily_tracker.buy_news.yf, "Search", self.search), \
              mock.patch.object(daily_tracker, "send_summary_email", lambda *a: sent.append(a)):
             daily_tracker.main()
-        subject, _, text = sent[0]
+        subject, self.html, text = sent[0]
         buys = text.split("TODAY'S BUY LIST:")[1].split("ALSO QUALIFIED:")[0]
         return subject, text, buys, recorded, sheet
 
@@ -253,6 +256,25 @@ class DailyEmail(unittest.TestCase):
         self.assertIn("ALM — 🟡 ALMOST READY", text.split("ALMOST READY:")[1])
         self.assertIn("BAD [WATCH] — No signal data", text)
         self.assertIn((3, 3, "WATCH"), sheet.updates)  # T1 fell off the shortlist
+
+    def test_news_is_shown_but_changes_nothing(self):
+        story = {"title": "Probe <b>hits</b> DIP", "publisher": "Wire", "link": "https://x.test/a",
+                 "providerPublishTime": datetime.now().timestamp(), "relatedTickers": ["DIP"]}
+        plain = self.run_tracker(lambda *_: (0.0, 0, set()))
+
+        def search(ticker, **_):
+            if ticker == "T2":
+                raise RuntimeError("blocked")
+            return mock.Mock(news=[story])
+
+        self.search = search
+        with mock.patch.object(daily_tracker.buy_news.time, "sleep"):
+            shown = self.run_tracker(lambda *_: (0.0, 0, set()))
+        self.assertEqual((plain[0], plain[3], plain[4].updates), (shown[0], shown[3], shown[4].updates))
+        self.assertIn("Probe <b>hits</b> DIP (Wire)", shown[2])
+        self.assertIn('<a href="https://x.test/a">Probe &lt;b&gt;hits&lt;/b&gt; DIP</a>', self.html)
+        self.assertIn("News could not be loaded", shown[2].split("T2:")[1])
+        self.assertIn("No headlines found", shown[1].split("T1:")[1])
 
     def test_option_reminders(self):
         subject, text, _, _, _ = self.run_tracker(lambda *_: (0.0, 0, set()), [
@@ -330,6 +352,27 @@ class SaturdayEmail(unittest.TestCase):
         self.assertEqual([r["Alloc_USD"] for r in rows[:4]], [250.0, 250.0, 0.0, 0.0])
         self.assertIn("Target 110.0 | Close after 90 trading days", rows[0]["Reason"])
         self.assertEqual({r["Ticker"]: r["Signal"] for r in rows}["BAD"], "NO_DATA")
+
+
+    def test_email_shows_news_but_the_sheet_does_not(self):
+        sent, recorded = [], []
+        book = mock.Mock()
+        book.worksheet.return_value.get_all_values.return_value = [["Ticker", "Active (Yes/No)"]] + [[n, "YES"] for n in NAMES]
+        story = {"title": "DIP falls", "publisher": "Wire", "link": "", "relatedTickers": ["DIP"],
+                 "providerPublishTime": datetime.now().timestamp()}
+        with mock.patch.dict("os.environ", {"SHEETS_SPREADSHEET_ID": "x", "DRY_RUN": ""}), \
+             mock.patch.object(saturday_signals, "get_sheet_client", lambda: mock.Mock(open_by_key=lambda _: book)), \
+             mock.patch.object(saturday_signals, "evaluate_ticker", fake_evaluate), \
+             mock.patch.object(saturday_signals, "fetch_market_context", lambda: (None, 16.0)), \
+             mock.patch.object(saturday_signals.trade_log, "record_signals", lambda _, rows, src: recorded.extend(rows) or (1, 0, 0)), \
+             mock.patch.object(saturday_signals.buy_news.yf, "Search", lambda *_, **__: mock.Mock(news=[story])), \
+             mock.patch.object(saturday_signals, "send_email", lambda *a: sent.append(a)):
+            saturday_signals.main()
+        _, html, text = sent[0]
+        self.assertIn("DIP falls (Wire)", text)
+        self.assertIn("DIP falls (Wire)", html)
+        self.assertEqual(text.count("No headlines found"), 2)  # T1 and T2, not the stocks that aren't BUYs
+        self.assertNotIn("DIP falls", str(recorded))
 
 
 class TradeLog(unittest.TestCase):

@@ -9,6 +9,7 @@ import gspread
 import yfinance as yf
 from google.oauth2.service_account import Credentials
 
+import buy_news
 import practice_results
 import trade_log
 from option_value import SELL_BEFORE_DAYS
@@ -232,6 +233,10 @@ def main():
     new_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], e["alloc_usd"]) for e in shortlist]
     other_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], 0.0) for e in also_qualified]
     practice_buys = [describe_buy(e["ticker"], e["rec"], e["live_price"], 0.0) for e in practice]
+    # Headlines sit beside each BUY for you to read. They don't change the list above.
+    headlines = buy_news.fetch_headlines([e["ticker"] for e in shortlist + also_qualified])
+    new_news = [headlines.get(e["ticker"]) for e in shortlist]
+    other_news = [headlines.get(e["ticker"]) for e in also_qualified]
     for e in shortlist:
         updates.append((e["row"], "Status", "ALERTED_BUY"))
         updates.append((e["row"], "Last_Alert_Date", today_str))
@@ -351,6 +356,10 @@ def main():
             return f"<li>{empty_msg}</li>"
         return "".join(f"<li>{item}</li>" for item in items)
 
+    def with_news(lines, news, show):
+        return [line + show(stories) for line, stories in zip(lines, news)]
+
+    news_note = buy_news.NEWS_NOTE if shortlist or also_qualified else ""
     html_body = f"""
     <h2>Daily Options &amp; Entry Tracker ({today_str})</h2>
     <p><b>VIX:</b> {vix:.1f}</p>
@@ -359,10 +368,10 @@ def main():
     <h3>⚠️ Fix These, or You May Miss an Alert</h3>
     <ul>{fmt_list(to_fix, "Nothing to fix.")}</ul>
     <h3>🟢 Today's BUY List (up to {cfg.max_positions_per_week} new trades and ${cfg.weekly_budget:.0f} a week)</h3>
-    <p>{limit_note}</p>
-    <ul>{fmt_list(new_buys, "No BUY signals today.")}</ul>
+    <p>{limit_note} {news_note}</p>
+    <ul>{fmt_list(with_news(new_buys, new_news, buy_news.news_html), "No BUY signals today.")}</ul>
     <h3>🟢 Also Qualified</h3>
-    <ul>{fmt_list(other_buys, "None.")}</ul>
+    <ul>{fmt_list(with_news(other_buys, other_news, buy_news.news_html), "None.")}</ul>
     <h3>🔵 Practice Trades ($0, no money in)</h3>
     <ul>{fmt_list(practice_buys, "None.")}</ul>
     <h3>🟡 Almost Ready</h3>
@@ -376,8 +385,8 @@ def main():
         f"Daily Options & Entry Tracker ({today_str}) | VIX: {vix:.1f}\n\n"
         f"EXIT ALERTS:\n" + ("\n".join(exit_alerts) or "None") + "\n\n"
         f"FIX THESE, OR YOU MAY MISS AN ALERT:\n" + ("\n".join(to_fix) or "None") + "\n\n"
-        f"TODAY'S BUY LIST:\n{limit_note}\n" + ("\n".join(new_buys) or "None") + "\n\n"
-        f"ALSO QUALIFIED:\n" + ("\n".join(other_buys) or "None") + "\n\n"
+        f"TODAY'S BUY LIST:\n{limit_note} {news_note}\n" + ("\n".join(with_news(new_buys, new_news, buy_news.news_text)) or "None") + "\n\n"
+        f"ALSO QUALIFIED:\n" + ("\n".join(with_news(other_buys, other_news, buy_news.news_text)) or "None") + "\n\n"
         f"PRACTICE TRADES ($0, NO MONEY IN):\n" + ("\n".join(practice_buys) or "None") + "\n\n"
         f"ALMOST READY:\n" + ("\n".join(almost_ready) or "None") + "\n\n"
         f"WATCHLIST:\n" + ("\n".join(watchlist_summary) or "None") + "\n\n"
