@@ -45,6 +45,14 @@ def stat(label, value, note=None):
         st.caption(str(note).replace("$", "\\$"))
 
 
+def show_price_and_trend(price):
+    """Today's price, which side of the 20-day average it is on, and the change over those 20 days."""
+    col_p, col_t, col_c = st.columns(3)
+    col_p.metric("Price now", f"${price:.2f}")
+    col_t.metric("20-day average", "Price is above it" if st.session_state.trend == "Bullish" else "Price is below it")
+    col_c.metric("Change over 20 days", f"{st.session_state.pct_change:+.1f}%")
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_cached_market_context():
     return fetch_market_context()
@@ -724,10 +732,10 @@ def calculate_put_call_ratio(ticker, expiry):
         pc_ratio = put_volume / call_volume
         
         if pc_ratio > 1.2:
-            sentiment = "Bearish (High put volume)"
+            sentiment = "Bearish, many puts traded"
             interpretation = "Market participants are hedging or expecting downside"
         elif pc_ratio < 0.8:
-            sentiment = "Bullish (High call volume)"
+            sentiment = "Bullish, many calls traded"
             interpretation = "Market participants are optimistic"
         else:
             sentiment = "Neutral"
@@ -767,15 +775,15 @@ def calculate_beta(ticker, market_ticker="SPY", period="1y"):
         beta = covariance / variance
         
         if beta > 1.5:
-            interpretation = "High beta - Significantly more volatile than market"
+            interpretation = "Significantly more volatile than market"
         elif beta > 1.2:
-            interpretation = "Elevated beta - More volatile than market"
+            interpretation = "More volatile than market"
         elif beta > 0.8:
-            interpretation = "Market beta - Similar volatility to market"
+            interpretation = "Similar volatility to market"
         elif beta > 0.5:
-            interpretation = "Low beta - Less volatile than market"
+            interpretation = "Less volatile than market"
         else:
-            interpretation = "Very low beta - Defensive stock"
+            interpretation = "Much less volatile than market"
         
         return round(beta, 2), interpretation
     except Exception as e:
@@ -795,11 +803,11 @@ def calculate_iv_hv_spread(current_iv, hv):
         return 0, "N/A"
     spread = (current_iv * 100) - hv
     if spread > 10:
-        status = "Expensive (IV > HV)"
+        status = "Expensive: IV is above HV"
     elif spread < -10:
-        status = "Cheap (IV < HV)"
+        status = "Cheap: IV is below HV"
     else:
-        status = "Fair (IV ≈ HV)"
+        status = "Fair: IV is close to HV"
     return round(spread, 1), status
 
 def calculate_skew(calls_df, puts_df, current_price, at_the_money_strike=None):
@@ -818,11 +826,11 @@ def calculate_skew(calls_df, puts_df, current_price, at_the_money_strike=None):
         skew = put_iv - call_iv if put_iv and call_iv else 0
         
         if skew > 0.05:
-            status = "Negative Skew (Puts expensive - Bearish bias)"
+            status = "Puts cost more than calls, which leans bearish"
         elif skew < -0.05:
-            status = "Positive Skew (Calls expensive - Bullish bias)"
+            status = "Calls cost more than puts, which leans bullish"
         else:
-            status = "Neutral Skew"
+            status = "No clear difference"
         
         return round(skew * 100, 1), status
     except Exception:
@@ -843,9 +851,9 @@ def calculate_term_structure(ticker, expiries):
     
     if len(term_data) >= 2:
         if term_data[0]['iv'] < term_data[-1]['iv']:
-            structure = "Contango (Upward sloping - Normal)"
+            structure = "Rising (normal)"
         else:
-            structure = "Backwardation (Downward sloping - Stress)"
+            structure = "Falling (can mean stress)"
         return term_data, structure
     return term_data, "Insufficient data"
 
@@ -1103,13 +1111,13 @@ def calculate_weighted_verdict(vix, rsi, iv_hv_spread, sentiment_score, skew, be
 
 def calculate_path_expectation(rsi, sentiment_score, atr_trend, vix_trend):
     if rsi > 55 and sentiment_score > 0.3:
-        return "Straight up", "Strong momentum + bullish sentiment"
+        return "Straight up", "Strong momentum and good news"
     elif 40 <= rsi <= 55 and sentiment_score > 0:
-        return "Pullback then rise", "Neutral RSI with positive sentiment - expect dip before breakout"
+        return "Pullback then rise", "Neutral RSI with good news, so a dip may come first"
     elif rsi < 40 and sentiment_score < 0:
-        return "More downside first", "Weak RSI + bearish sentiment"
+        return "More downside first", "Weak RSI and bad news"
     else:
-        return "Gradual rise", "Mixed signals - expect slower appreciation"
+        return "Gradual rise", "Mixed signals, so any rise may be slow"
 
 def get_pullback_entry_recommendation(current_price, hist_data, rsi, sentiment_score, atr_pct):
     """
@@ -1337,7 +1345,7 @@ def get_ai_research(ticker):
     
     news_articles = fetch_news_finnhub(ticker)
     if not news_articles:
-        return f"ℹ️ No recent news found for {ticker}"
+        return f"No recent news found for {ticker}"
     
     current_price = get_cached_current_price(ticker)
     price_context = f" at ${current_price:.2f}" if current_price else ""
@@ -1548,8 +1556,8 @@ with st.sidebar:
     st.divider()
     
     st.subheader("Weekly plan")
-    weekly_budget = st.number_input("Weekly Budget ($)", min_value=100.0, max_value=100000.0, value=500.0, step=50.0)
-    max_positions_per_week = st.slider("Max Positions / Week", 1, 5, 2)
+    weekly_budget = st.number_input("Weekly budget ($)", min_value=100.0, max_value=100000.0, value=500.0, step=50.0)
+    max_positions_per_week = st.slider("Most trades in a week", 1, 5, 2)
     option_limit = st.number_input(
         "Most to pay for one option ($)", min_value=50.0, max_value=100000.0, value=1000.0, step=50.0,
         help="You can lose all of it. An option that costs more than this is never shown as a BUY.",
@@ -1577,7 +1585,7 @@ with st.sidebar:
             current_index = st.session_state.expiries.index(st.session_state.last_selected_expiry)
         
         expiry = st.selectbox(
-            "Select Expiry for Analysis Tabs:", 
+            "Expiry for the Analysis tab", 
             st.session_state.expiries,
             index=current_index,
             help="Select any expiry to compare its options in the Analysis tab"
@@ -1597,7 +1605,7 @@ with st.sidebar:
     st.divider()
     
     # --- Clear Cache ---
-    if st.button("Clear Cache", help="Clear cached data if you're seeing stale information", use_container_width=True):
+    if st.button("Clear saved data", help="Clear cached data if you're seeing stale information", use_container_width=True):
         st.cache_data.clear()
         for key in ['expiries', 'last_selected_expiry', 'price', 'hist_data', 'stock_name', 'trend', 'pct_change', 'tech_score', 'verdict_reasons', 'data_fetched']:
             if key in st.session_state:
@@ -1738,14 +1746,13 @@ with t_dashboard:
     weighted_confidence = 0
     vix = 15
 
-    mode_label = "PROXY_MODE (Neutral sentiment/PCR defaults)" if cfg.proxy_mode else "LIVE_CATALYSTS"
-    st.caption(f"Run Mode: **{mode_label}** | Exit alarms required before entry.")
-    
     try:
         _spy_returns = get_cached_market_context()[0]
     except Exception:  # Yahoo refused, and the rest of the page must still load
         _spy_returns = None
     st.markdown(f"**{market_line(_spy_returns)}**")
+    st.caption("News scores are " + ("not loaded, so they count as neutral." if cfg.proxy_mode else "loaded and included in the score.")
+               + " Set your stop and target alarms before you rely on a trade.")
 
     _has_ticker = bool(st.session_state.price)
     with st.expander("My stocks today: one decision for every stock", expanded=not _has_ticker):
@@ -1764,13 +1771,7 @@ with t_dashboard:
         with summary_area:
             summary_placeholder = st.empty()
             summary_placeholder.info("Working out today's strategy...")
-        st.divider()
-        
-        col_p, col_t = st.columns(2)
-        col_p.metric("Current Underlying Price", f"${S:.2f}")
-        col_t.metric("20-Day Baseline Trend", st.session_state.trend, f"{st.session_state.pct_change:.1f}%")
-        
-        st.divider()
+        show_price_and_trend(S)
         
         vix = get_vix()
         hist_data = st.session_state.hist_data
@@ -1789,7 +1790,6 @@ with t_dashboard:
             sentiment_score = sentiment_data.get('sentiment_score', 0)
         else:
             sentiment_score = 0
-            st.caption("Run AI Research in the AI tab for sentiment analysis")
         
         current_expiry = pick_decision_expiry(st.session_state.expiries)  # market readings use the decision engine's expiry
         
@@ -1892,51 +1892,42 @@ with t_dashboard:
         macro_data = get_macro_data()
         sector, industry = get_sector_for_ticker(st.session_state.current_ticker)
         
-        col_m1, col_m2, col_m3 = st.columns(3)
-        
+        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
         with col_m1:
-            stat("VIX (Fear Index)", f"{macro_data.get('vix', 15):.1f}", macro_data.get('regime', 'Neutral'))
-            
-            if macro_data.get('spy_change_5d') is not None:
-                st.metric("SPY (5-Day)", f"${macro_data.get('spy_price', 0):.2f}", 
-                         delta=f"{macro_data.get('spy_change_5d', 0):+.1f}%")
-        
+            stat("VIX (fear index)", f"{macro_data.get('vix', 15):.1f}", macro_data.get('regime', 'Neutral'))
         with col_m2:
-            st.metric("Sector", sector)
-            st.metric("Industry", industry)
-            
-            # Sector performance - show relevant sectors
-            if macro_data.get('sector_data'):
-                for sector_name, data in macro_data['sector_data'].items():
-                    if sector_name in ["Semiconductors", "Technology", "Quantum/Computing"]:
-                        st.metric(f"{sector_name} (5D)", f"{data['change_5d']:+.1f}%")
-        
+            if macro_data.get('spy_change_5d') is not None:
+                stat("S&P 500 fund (SPY)", f"${macro_data.get('spy_price', 0):.2f}", f"{macro_data.get('spy_change_5d', 0):+.1f}% in 5 days")
         with col_m3:
-            # Earnings
-            if earnings_date:
-                if days_to_earnings < 0:
-                    st.metric("Next Earnings", "Recently passed")
-                elif days_to_earnings < 7:
-                    st.warning(f"Earnings in {days_to_earnings} days")
-                    stat("Next Earnings", f"In {days_to_earnings} days", "High risk")
-                else:
-                    stat("Next Earnings", f"In {days_to_earnings} days", f"{earnings_date.strftime('%b %d')}")
+            stat("Sector", sector, industry)
+        with col_m4:
+            if not earnings_date:
+                stat("Next earnings", "Not found", "Check it yourself before buying")
+            elif days_to_earnings < 0:
+                st.metric("Next earnings", "Recently passed")
             else:
-                st.metric("Next Earnings", "N/A")
-            
-            # Quick market events button
-            if st.button("Market Events", use_container_width=True):
-                events = get_market_events_today()
-                if events:
-                    with st.expander("Top Market Headlines", expanded=True):
-                        for article in events[:3]:
-                            headline = article.get('headline', '')
-                            if len(headline) > 80:
-                                headline = headline[:80] + "..."
-                            st.write(f"• {headline}")
-                            st.caption(f"  Source: {article.get('source', 'Unknown')}")
-                else:
-                    st.info("No market events found")
+                stat("Next earnings", f"In {days_to_earnings} days",
+                     f"{earnings_date:%d %b}" + (", high risk" if days_to_earnings < 7 else ""))
+
+        # Sectors closest to the stocks on the list, over 5 days
+        sectors = [(name, data) for name, data in (macro_data.get('sector_data') or {}).items()
+                   if name in ("Semiconductors", "Technology", "Quantum/Computing")]
+        if sectors:
+            for col, (name, data) in zip(st.columns(4), sectors):
+                with col:
+                    stat(name, f"{data['change_5d']:+.1f}%", "Over 5 days")
+
+        if st.button("Show market headlines"):
+            events = get_market_events_today()
+            if events:
+                with st.expander("Top market headlines", expanded=True):
+                    for article in events[:3]:
+                        headline = article.get('headline', '')
+                        if len(headline) > 80:
+                            headline = headline[:80] + "..."
+                        st.text(f"{headline} ({article.get('source', 'Unknown')})")
+            else:
+                st.info("No market headlines found")
 
         # --- NOW SHOW MARKET VERDICT ---
         st.divider()
@@ -1951,15 +1942,12 @@ with t_dashboard:
         
         col_v1, col_v2 = st.columns(2)
         with col_v1:
-            stat("Strict (needs 4 of 5)", strict_verdict, f"{strict_passed}/5 conditions met")
-            st.caption(f"Confidence: {strict_confidence:.0f}%")
+            stat("Strict (needs 4 of 5)", strict_verdict, f"{strict_passed} of 5 conditions met, {strict_confidence:.0f}% confidence")
         with col_v2:
             stat("Weighted (six factors)", weighted_verdict, f"{weighted_confidence:.0f}% confidence")
         if not options_loaded:
             st.caption("Option prices didn't load, so IV/HV and skew count as neutral here.")
-        st.caption(f"Factors: VIX 20%, RSI 15%, IV/HV 20%, Sentiment 20%, Skew 15%, Beta 10%")
-
-
+        st.caption("Weights: VIX 20%, RSI 15%, IV against HV 20%, news score 20%, skew 15%, beta 10%. Background only: this never makes or cancels a BUY.")
 
         # ============================================================
         # UPCOMING EARNINGS AND NEWS HEADLINES
@@ -1983,13 +1971,13 @@ with t_dashboard:
             st.markdown("**Economic headlines published today**")
             st.caption("These are news stories, not scheduled events. They don't affect the decision or the amount to spend.")
             for article in economic_news[:8]:
-                st.text(f"• {article['event']} ({article['source']})")
+                st.text(f"{article['event']} ({article['source']})")
 
         # ============================================================
         # HISTORICAL PRICE CHART (MOVED FROM TECHNICAL TAB)
         # ============================================================
         st.divider()
-        st.subheader("Price & technical chart")
+        st.subheader("Price and averages")
         
         # Calculate EMAs and Bollinger Bands
         hist_chart = hist_data.copy()
@@ -2002,13 +1990,9 @@ with t_dashboard:
         
         # Display the chart
         show_bb = st.checkbox("Show Bollinger Bands", value=False)
-        chart_cols = ['Close', 'ema8', 'ema20'] + (['upper', 'lower'] if show_bb else [])
+        hist_chart = hist_chart.rename(columns={"ema8": "8-day average", "ema20": "20-day average", "upper": "Upper band", "lower": "Lower band"})
+        chart_cols = ['Close', '8-day average', '20-day average'] + (['Upper band', 'Lower band'] if show_bb else [])
         st.line_chart(hist_chart[chart_cols], color=["#1b2422", "#2f7fc1", "#c08a2b"] + (["#9aa6a1", "#9aa6a1"] if show_bb else []))
-        st.caption(
-            "Close price with EMA8, EMA20"
-            + (", and Bollinger Bands (Upper/Lower)" if show_bb else " (toggle checkbox for Bollinger Bands)")
-        )
-
         # ============================================================
         # TRADING DECISION FRAMEWORK (Enhanced Robust Logic)
         # ============================================================
@@ -2072,33 +2056,29 @@ with t_dashboard:
 
         st.markdown(card(
             COLORS[rec_color], plain(decision["recommendation"]), plain(decision["summary"]), entry_text,
-            f"Confidence: {decision['confidence']}% | Regime: {decision['regime']}",
+            f"Confidence {decision['confidence']}%. Market: {decision['regime']}.",
         ), unsafe_allow_html=True)
         
         # --- Quick Summary Cards ---
         col_q1, col_q2, col_q3, col_q4 = st.columns(4)
         with col_q1:
-            stat("Market Environment", plain(market_verdict), f"{market_confidence:.0f}% confidence")
+            stat("Market conditions", plain(market_verdict), f"{market_confidence:.0f}% confidence")
         with col_q2:
-            st.metric("Entry Zone", f"${decision['entry_zone_low']:.2f} - ${decision['entry_zone_high']:.2f}")
+            st.metric("Entry zone", f"${decision['entry_zone_low']:.2f} - ${decision['entry_zone_high']:.2f}")
         with col_q3:
-            st.metric("Stop Loss", f"${decision['stop_loss']:.2f}")
+            st.metric("Stop loss", f"${decision['stop_loss']:.2f}")
         with col_q4:
             stat("Target", f"${decision['target_price']:.2f}", f"{decision['target_percent']:.1f}% upside")
 
-        alarm_status = "Required (Set Stop & Profit Alarms)" if cfg.require_exit_alarms else "Optional"
-        _eff_run_mode = decision.get('run_mode', 'PROXY_MODE' if decision['proxy_mode'] else 'LIVE_CATALYSTS')
         st.caption(
-            f"Planned Stock Budget: **${decision['alloc_usd']:.2f}** ({decision['position_size']}) | "
-            f"Est. Shares (at spot): **{decision['est_shares']}** | "
-            f"Exit Alarms: **{alarm_status}** | "
-            f"Run Mode: **{_eff_run_mode}**"
+            f"Planned amount for shares: **\\${decision['alloc_usd']:.2f}** ({decision['position_size']}), "
+            f"about **{decision['est_shares']}** shares at today's price."
+            + (" Set a stop alarm and a target alarm as soon as you buy." if cfg.require_exit_alarms else "")
         )
-
         
         # --- Expandable: Why this recommendation ---
         with st.expander("Why this recommendation", expanded=False):
-            st.markdown("**Decision Drivers**")
+            st.markdown("These points make up the score. The score doesn't decide a BUY, it only orders the stocks that already are one.")
             
             # Show factor details
             if decision.get('factor_details'):
@@ -2110,47 +2090,45 @@ with t_dashboard:
             # Show score breakdown
             col_bull, col_bear, col_net = st.columns(3)
             with col_bull:
-                stat("Bullish Score", f"{decision['bullish_score']:.1f}", f"Strong: {decision['strong_bullish']}")
+                stat("Bullish score", f"{decision['bullish_score']:.1f}", f"Strong: {decision['strong_bullish']}")
             with col_bear:
-                stat("Bearish Score", f"{decision['bearish_score']:.1f}", f"Strong: {decision['strong_bearish']}")
+                stat("Bearish score", f"{decision['bearish_score']:.1f}", f"Strong: {decision['strong_bearish']}")
             with col_net:
-                stat("Net Score", f"{decision['net_score']:+.1f}", "BUY threshold: 1.5")
+                stat("Net score", f"{decision['net_score']:+.1f}", "Bullish minus bearish")
             
             # Progress bar for net score
             max_score = max(abs(decision['net_score']), 5)
             progress_pct = (decision['net_score'] + max_score) / (2 * max_score)
             st.progress(min(progress_pct, 1.0))
-            st.caption(f"Regime: {decision['regime']} | Confidence: {decision['confidence']}%")
+            st.caption(f"Market: {decision['regime']}. Confidence {decision['confidence']}%.")
         
         # --- Expandable: Execution Plan ---
         with st.expander("Execution plan", expanded=False):
-            st.markdown("#### Recommended Trade Setup")
-            
             col_e1, col_e2, col_e3 = st.columns(3)
             with col_e1:
-                st.metric("Entry Zone", f"${decision['entry_zone_low']:.2f} - ${decision['entry_zone_high']:.2f}")
-                st.caption(f"Current: ${S:.2f} (top of zone is {((decision['entry_zone_high']/S)-1)*100:+.1f}% from current)")
+                st.metric("Entry zone", f"${decision['entry_zone_low']:.2f} - ${decision['entry_zone_high']:.2f}")
+                st.caption(f"Price now \\${S:.2f} (top of zone is {((decision['entry_zone_high']/S)-1)*100:+.1f}% from it)")
             with col_e2:
-                st.metric("Stop Loss", f"${decision['stop_loss']:.2f}")
-                st.caption(f"Risk: ${S - decision['stop_loss']:.2f} ({((decision['stop_loss']/S)-1)*100:.1f}%)")
+                st.metric("Stop loss", f"${decision['stop_loss']:.2f}")
+                st.caption(f"Risk \\${S - decision['stop_loss']:.2f} ({((decision['stop_loss']/S)-1)*100:.1f}%)")
             with col_e3:
                 st.metric("Target", f"${decision['target_price']:.2f}")
-                st.caption(f"Reward: ${decision['target_price'] - S:.2f} ({((decision['target_price']/S)-1)*100:.1f}%)")
+                st.caption(f"Reward \\${decision['target_price'] - S:.2f} ({((decision['target_price']/S)-1)*100:.1f}%)")
             
             st.divider()
-            st.markdown(f"#### Stock Position Size (Equity Reference): {decision['position_size']}")
+            st.markdown(f"#### Shares: {decision['position_size']}")
             col_a1, col_a2 = st.columns(2)
-            col_a1.metric("Planned Allocation", f"${decision['alloc_usd']:.0f}")
-            col_a2.metric("Est. Shares (at spot)", f"{decision['est_shares']}")
+            col_a1.metric("Planned amount", f"${decision['alloc_usd']:.0f}")
+            col_a2.metric("Shares at today's price", f"{decision['est_shares']}")
             
             # Risk warning for high beta
             if beta > 1.5:
-                st.warning(f"High beta stock ({beta:.2f}) - Consider smaller position size and wider stop loss.")
+                st.warning(f"This stock moves much more than the market (beta {beta:.2f}), so expect bigger swings.")
             elif beta > 1.2:
-                st.info(f"Elevated beta ({beta:.2f}) - Normal monitoring recommended.")
+                st.info(f"This stock moves a little more than the market (beta {beta:.2f}).")
             
             if cfg.require_exit_alarms and strategy_summary["plan"] and not strategy_summary["plan"]["practice"]:
-                st.warning("**Exit Alarms Required:** Set both your **stop-loss** and **profit-booking** alarms on your broker immediately after fill, then record the trade in the `Saturday_Signals` tab of your Google Sheet.")
+                st.warning("Set your **stop** and **target** alarms with your broker as soon as you have bought, then record the trade in the `Saturday_Signals` tab of your Google Sheet.")
 
         # ============================================================
         # ENHANCED GROQ AI INSIGHT WITH MACRO CONTEXT
@@ -2278,7 +2256,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                         response = call_groq_with_retry(client, ai_prompt)
                         
                         if response:
-                            st.markdown(f"**AI Insight:**\n\n{response}")
+                            st.markdown(f"{response}")
                         else:
                             st.info("AI insight temporarily unavailable. Please try again later.")
                     else:
@@ -2293,14 +2271,14 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         else:
             path_icon, path_text = calculate_path_expectation(rsi_val, sentiment_score, atr_pct > 1.5, vix > 20)
         
-        st.info(f"{path_icon} **Path Expectation:** {path_text}")
+        st.info(f"**Path expectation: {path_icon[0].lower()}{path_icon[1:]}.** {path_text}. A rough guide only, not part of the decision.")
         
         is_pullback_scenario = (path_icon == "Pullback then rise")
         
         if is_pullback_scenario:
             st.divider()
             st.subheader("Possible pullback levels")
-            st.caption("For reference only, based on ATR, RSI and Bollinger Bands. For what to do, follow the Strategy Summary at the top of this page.")
+            st.caption("For reference only, based on ATR, RSI and Bollinger Bands. For what to do, follow the strategy summary at the top of this page.")
             
             curr_indicators, _ = get_technicals(hist_data)
             
@@ -2312,25 +2290,25 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
             
             with col_e1:
                 stat(
-                    "Estimated Pullback Price", 
+                    "Estimated pullback price", 
                     f"${pullback_data['estimated_entry']:.2f}",
-                    f"-{pullback_data['estimated_pullback_pct']:.1f}% from current"
+                    f"{pullback_data['estimated_pullback_pct']:.1f}% below today's price"
                 )
-                st.caption(f"Expected in ~{abs(pullback_data['estimated_days_to_pullback'])} trading days")
+                st.caption(f"Expected in about {abs(pullback_data['estimated_days_to_pullback'])} trading days")
                 st.caption(f"Confidence: {pullback_data.get('confidence', 'Medium')}")
             
             with col_e2:
-                st.write("**Likely Range**")
+                st.write("**Likely range**")
                 st.write(f"${pullback_data['entry_range']['aggressive']:.2f} to ${pullback_data['entry_range']['conservative']:.2f}")
             
             with col_e3:
-                st.write("**Support Levels**")
-                st.write(f"1st Support (SMA20): ${pullback_data['support_levels']['first_support']:.2f}")
-                st.write(f"2nd Support (Lower BB): ${pullback_data['support_levels']['second_support']:.2f}")
+                st.write("**Support levels**")
+                st.write(f"First (20-day average): ${pullback_data['support_levels']['first_support']:.2f}")
+                st.write(f"Second (lower Bollinger band): ${pullback_data['support_levels']['second_support']:.2f}")
                 if pullback_data['support_levels']['deep_support']:
-                    st.write(f"3rd Support (3% under the lower BB): ${pullback_data['support_levels']['deep_support']:.2f}")
+                    st.write(f"Third (3% under the lower band): ${pullback_data['support_levels']['deep_support']:.2f}")
             
-            st.caption(f"Sentiment Context: {pullback_data['sentiment_text']}")
+            st.caption(f"News: {pullback_data['sentiment_text']}")
 
         st.divider()
         
@@ -2366,41 +2344,35 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
         col_k1, col_k2, col_k3, col_k4 = st.columns(4)
         with col_k1:
             regime_text, _ = get_market_regime(vix)
-            stat("VIX (Fear Index)", f"{vix:.1f}", regime_text)
+            stat("VIX (fear index)", f"{vix:.1f}", regime_text)
         with col_k2:
-            stat("ATR (14d)", f"${atr_val:.2f}", f"{atr_pct:.1f}% of price")
+            stat("Typical daily move (ATR, 14 days)", f"${atr_val:.2f}", f"{atr_pct:.1f}% of price")
         with col_k3:
             rsi_status = "Overbought" if rsi_val > 70 else ("Oversold" if rsi_val < 30 else "Neutral")
-            stat("RSI (14d)", f"{rsi_val:.1f}", rsi_status)
+            stat("RSI (14 days)", f"{rsi_val:.1f}", rsi_status)
         with col_k4:
-            st.metric("Beta (vs SPY)", f"{beta:.2f}")
-        
-        st.divider()
+            st.metric("Beta against SPY", f"{beta:.2f}")
         
         col_k5, col_k6, col_k7, col_k8 = st.columns(4)
         with col_k5:
             spread_status = "Fair" if -10 <= iv_hv_spread <= 10 else ("Expensive" if iv_hv_spread > 10 else "Cheap")
-            stat("IV/HV Spread", *((f"{iv_hv_spread:+.1f}%", spread_status) if options_loaded else ("N/A", "Option prices didn't load")))
+            stat("IV minus HV", *((f"{iv_hv_spread:+.1f}%", spread_status) if options_loaded else ("N/A", "Option prices didn't load")))
         with col_k6:
-            skew_status = "Bullish" if skew > 0 else ("Bearish" if skew < 0 else "Neutral")
+            skew_status = "Puts cost more than calls" if skew > 0 else ("Calls cost more than puts" if skew < 0 else "No difference")
             stat("Skew", *((f"{skew:+.1f}%", skew_status) if options_loaded else ("N/A", "Option prices didn't load")))
         with col_k7:
             if sentiment_data:
                 sentiment_color = "Bullish" if sentiment_score > 0.3 else ("Bearish" if sentiment_score < -0.3 else "Neutral")
-                stat("AI Sentiment", f"{sentiment_score:+.2f}", sentiment_color)
+                stat("AI news score", f"{sentiment_score:+.2f}", sentiment_color)
             else:
-                stat("AI Sentiment", "N/A", "Run AI Research")
+                stat("AI news score", "Not run", "Open the AI research tab")
         with col_k8:
-            if days_to_earnings:
-                if days_to_earnings < 0:
-                    st.metric("Next Earnings", "Recently passed")
-                elif days_to_earnings < 7:
-                    st.warning(f"Earnings in {days_to_earnings} days")
-                    stat("Earnings", f"In {days_to_earnings} days", "High risk")
-                else:
-                    st.metric("Next Earnings", f"In {days_to_earnings} days")
+            if days_to_earnings is None:
+                st.metric("Next earnings", "Not found")
+            elif days_to_earnings < 0:
+                st.metric("Next earnings", "Recently passed")
             else:
-                st.metric("Next Earnings", "N/A")
+                stat("Next earnings", f"In {days_to_earnings} days", "High risk" if days_to_earnings < 7 else None)
         
         st.divider()
         
@@ -2414,13 +2386,13 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
             with col_s1:
                 if sentiment_score > 0.3:
                     st.success(f"**Sentiment: {sentiment_label}**")
-                    stat("Sentiment Score", f"+{sentiment_score:.2f}", "Bullish")
+                    stat("News score", f"+{sentiment_score:.2f}", "Bullish")
                 elif sentiment_score < -0.3:
                     st.error(f"**Sentiment: {sentiment_label}**")
-                    stat("Sentiment Score", f"{sentiment_score:.2f}", "Bearish")
+                    stat("News score", f"{sentiment_score:.2f}", "Bearish")
                 else:
                     st.info(f"**Sentiment: {sentiment_label}**")
-                    stat("Sentiment Score", f"{sentiment_score:.2f}", "Neutral")
+                    stat("News score", f"{sentiment_score:.2f}", "Neutral")
             with col_s2:
                 risk_adj = sentiment_data.get('risk_adjustment', 0)
                 if risk_adj > 0:
@@ -2436,12 +2408,12 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                 else:
                     st.caption("No immediate catalysts detected")
         else:
-            st.info("Run AI Research in the AI tab to get sentiment analysis")
-            if st.button("Analyze Sentiment Now"):
+            st.info("No news score yet. Open the AI research tab to get one.")
+            if st.button("Score the news now"):
                 st.session_state.ai_brief = ""
                 st.rerun()
     else:
-        st.info("Analyze a ticker to see the Dashboard")
+        st.info("Type a ticker in the sidebar and press Analyze to see its dashboard.")
 
 # ========================
 # ANALYSIS TAB (NEW - Replaces old main view)
@@ -2459,11 +2431,9 @@ with t_analysis:
             8: "Speculative (0.30–0.40 Δ)",
         }
         if selected_tier_tab in tier_labels:
-            st.info(f"Opened from Dashboard: **{tier_labels[selected_tier_tab]}** — select that sub-tab below.")
+            st.info(f"Opened from the Dashboard: **{tier_labels[selected_tier_tab]}**. Select that tab below.")
         
-        col_p, col_t = st.columns(2)
-        col_p.metric("Current Underlying Price", f"${S:.2f}")
-        col_t.metric("20-Day Baseline Trend", st.session_state.trend, f"{st.session_state.pct_change:.1f}%")
+        show_price_and_trend(S)
         
         st.divider()
         
@@ -2553,7 +2523,7 @@ with t_analysis:
                     st.warning(f"No {tier_label} contract has a live price. The closest one is shown for reference only.")
                 
                 if best_contract.get('gamma_theta_ratio', 0) > 1.0:
-                    st.caption(f"Gamma/Theta Ratio: {best_contract['gamma_theta_ratio']:.2f} (Excellent acceleration)")
+                    st.caption(f"Gamma/theta ratio: {best_contract['gamma_theta_ratio']:.2f}")
                 
                 if best_contract['volume'] < 50:
                     st.warning(f"{best_contract['liquidity_status']}: {best_contract['liquidity_warning']}")
@@ -2587,7 +2557,7 @@ with t_analysis:
                 default_index = strike_list.index(best_contract['strike']) if best_contract['strike'] in strike_list else 0
                 
                 selected_k = st.selectbox(
-                    f"Select Strike to Analyze ({tier_label} Comparison):", 
+                    f"Strike to compare ({tier_label})", 
                     strike_list, 
                     index=default_index, 
                     key=f"compare_analysis_{tier_label}_{current_expiry}"
@@ -2613,24 +2583,27 @@ with t_analysis:
                         elif strategy_summary["money_buy_now"]:
                             st.success("The price gap is acceptable, and the stock is a BUY today")
                         else:
-                            st.info(f"ℹ️ The price gap is acceptable, but don't buy it. Today's decision: {strategy_summary['action']}")
-                        st.caption("The Option Pick on the Dashboard decides whether to buy.")
-                        st.metric("Composite Score", f"{selected_contract['cts']}/100")
-                        st.metric("Entry Target", f"${selected_contract['mid']:.2f}")
+                            st.info(f"The price gap is acceptable, but don't buy it. Today's decision: {strategy_summary['action']}")
+                        st.caption("The option pick on the Dashboard decides whether to buy.")
+                        st.metric("Composite score", f"{selected_contract['cts']}/100")
+                        st.metric("Mid price", f"${selected_contract['mid']:.2f}")
                         
                     with c2:
-                        st.metric("Cost / Most You Can Lose", f"${selected_rated['cost']:,.0f}" if selected_rated else "No live price")
-                        st.write(f"**Sell by:** {selected_date} (`{selected_hold} days`)")
-                        st.metric("Volume Today", f"{selected_contract['volume']:,}")
-                        st.metric("Open Interest", f"{selected_contract['open_interest']:,}")
+                        st.metric("Cost, and most you can lose", f"${selected_rated['cost']:,.0f}" if selected_rated else "No live price")
+                        st.write(f"**Sell by:** {selected_date} ({selected_hold} days)")
+                        st.metric("Volume today", f"{selected_contract['volume']:,}")
+                        st.metric("Open interest", f"{selected_contract['open_interest']:,}")
 
                     with c3:
-                        st.write("**Model estimates**")
-                        st.write(f"- Stat Probability: `{selected_contract['delta'] * 100:.1f}%`")
-                        st.write(f"- Stock Touches Strike: `{selected_contract['p_touch'] * 100:.1f}%`")
-                        st.write(f"- Gamma/Theta Ratio: `{selected_contract.get('gamma_theta_ratio', 0):.2f}`")
-                        st.write(f"- IV: `{selected_contract['iv']*100:.1f}%` | Theta: `-{abs(selected_contract['theta']):.3f}`")
-                        st.write(f"- Bid-Ask Spread: `${selected_contract['spread']:.2f}` ({selected_contract['spread_pct']:.1f}%)")
+                        st.markdown(
+                            "| Model estimate | |\n|---|---|\n"
+                            f"| Chance of ending above the strike, roughly | {selected_contract['delta'] * 100:.1f}% |\n"
+                            f"| Chance the stock touches the strike | {selected_contract['p_touch'] * 100:.1f}% |\n"
+                            f"| Gamma/theta ratio | {selected_contract.get('gamma_theta_ratio', 0):.2f} |\n"
+                            f"| Implied volatility | {selected_contract['iv'] * 100:.1f}% |\n"
+                            f"| Value lost each day (theta) | \\${abs(selected_contract['theta']):.3f} |\n"
+                            f"| Gap between buying and selling price | \\${selected_contract['spread']:.2f} ({selected_contract['spread_pct']:.1f}%) |"
+                        )
                         
                     if selected_rated:
                         show_option_results(selected_rated)
@@ -2638,10 +2611,10 @@ with t_analysis:
                         try:
                             h_chart = yf.Ticker(selected_contract['symbol']).history(period="1mo")
                             if not h_chart.empty:
-                                st.caption("Contract Price History (Last 30 days)")
+                                st.caption("Contract price, last 30 days")
                                 st.line_chart(h_chart['Close'], color=INK)
                                 if 'Volume' in h_chart.columns and h_chart['Volume'].sum() > 0:
-                                    st.caption("Daily Trading Volume (Last 30 days)")
+                                    st.caption("Contracts traded each day, last 30 days")
                                     st.bar_chart(h_chart['Volume'], color=INK)
                         except:
                             st.caption("Historical chart data unavailable")
@@ -2681,22 +2654,22 @@ with t_quant:
                 col_pc1, col_pc2, col_pc3 = st.columns(3)
                 with col_pc1:
                     if pc_ratio:
-                        stat("Put/Call Ratio (Volume)", f"{pc_ratio:.2f}", pc_sentiment)
+                        stat("Put/call ratio (volume)", f"{pc_ratio:.2f}", pc_sentiment)
                         st.caption(pc_interpretation)
-                        st.caption(f"Call Volume: {call_vol:,} | Put Volume: {put_vol:,}")
+                        st.caption(f"{call_vol:,.0f} calls and {put_vol:,.0f} puts traded")
                     else:
-                        st.info("Put/Call ratio unavailable - insufficient volume data")
+                        st.info("The put/call ratio is not available because too few options traded.")
                 
                 with col_pc2:
                     beta, beta_interpretation = calculate_beta(st.session_state.current_ticker)
-                    stat("Beta (vs SPY)", f"{beta:.2f}", beta_interpretation)
+                    stat("Beta against SPY", f"{beta:.2f}", beta_interpretation)
                 
                 with col_pc3:
                     hv = calculate_hv(st.session_state.hist_data)
                     atm_idx = (calls_df['strike'] - S).abs().argsort()[:1]
                     current_iv = calls_df.iloc[atm_idx]['impliedVolatility'].iloc[0] * 100 if not calls_df.empty else 0
-                    st.metric("Current IV", f"{current_iv:.1f}%")
-                    st.metric("Historical Vol", f"{hv:.1f}%")
+                    st.metric("Implied volatility (IV)", f"{current_iv:.1f}%")
+                    st.metric("Historical volatility (HV)", f"{hv:.1f}%")
                 
                 st.divider()
                 
@@ -2711,28 +2684,28 @@ with t_quant:
                 
                 col_v1, col_v2, col_v3 = st.columns(3)
                 with col_v1:
-                    st.metric("Implied Volatility (IV)", f"{selected_row['impliedVolatility']*100:.1f}%")
+                    st.metric("Implied volatility (IV)", f"{selected_row['impliedVolatility']*100:.1f}%")
                 with col_v2:
-                    st.metric("Historical Volatility (HV)", f"{hv:.1f}%")
+                    st.metric("Historical volatility (HV)", f"{hv:.1f}%")
                 with col_v3:
-                    stat("IV - HV Spread", f"{spread:.1f}%", spread_status)
+                    stat("IV minus HV", f"{spread:.1f}%", spread_status)
                 
                 st.divider()
                 st.subheader("Skew analysis")
                 
                 skew, skew_status = calculate_skew(calls_df, puts_df, S, selected_strike)
-                stat("Put/Call Volatility Skew", f"{skew:.1f}%", skew_status)
-                st.caption("Positive skew = Calls expensive (Bullish) | Negative skew = Puts expensive (Bearish)")
+                stat("Put minus call volatility", f"{skew:.1f}%", skew_status)
+                st.caption("Above zero means puts cost more than calls. Below zero means calls cost more than puts.")
                 
                 st.divider()
                 st.subheader("Term structure (IV by expiry)")
                 
                 term_data, term_structure = calculate_term_structure(st.session_state.current_ticker, st.session_state.expiries)
                 if term_data:
-                    st.metric("Term Structure", term_structure)
+                    st.metric("Term structure", term_structure)
                     term_df = pd.DataFrame(term_data)
                     st.line_chart(term_df.set_index('days')['iv'], color=INK)
-                    st.caption("Upward slope (Contango) = Normal | Downward slope (Backwardation) = Market stress")
+                    st.caption("Rising from left to right is normal. Falling from left to right can mean the market is stressed.")
                 else:
                     st.info("Insufficient data for term structure")
             else:
@@ -2750,7 +2723,7 @@ with t_quant:
 with t_tech:
     if st.session_state.price and not st.session_state.hist_data.empty:
         S = st.session_state.price
-        st.subheader("Momentum & volatility health")
+        st.subheader("Momentum and volatility")
         
         try:
             atr_val, atr_pct = calculate_atr(st.session_state.hist_data)
@@ -2763,12 +2736,12 @@ with t_tech:
         
         col_a1, col_a2, col_a3 = st.columns(3)
         with col_a1:
-            stat("ATR (14d)", f"${atr_val:.2f}", f"{atr_pct:.1f}% of price")
+            stat("Typical daily move (ATR, 14 days)", f"${atr_val:.2f}", f"{atr_pct:.1f}% of price")
         with col_a2:
             rsi_status = "Overbought" if rsi_val > 70 else ("Oversold" if rsi_val < 30 else "Neutral")
-            stat("RSI (14d)", f"{rsi_val:.1f}", rsi_status)
+            stat("RSI (14 days)", f"{rsi_val:.1f}", rsi_status)
         with col_a3:
-            st.metric("Historical Vol (20d)", f"{hv_val:.1f}%")
+            st.metric("Historical volatility (20 days)", f"{hv_val:.1f}%")
         
         current_expiry = pick_decision_expiry(st.session_state.expiries)
         if current_expiry:
@@ -2778,28 +2751,26 @@ with t_tech:
                 current_iv = calls_df.iloc[atm_idx]['impliedVolatility'].iloc[0] if not calls_df.empty else None
                 if current_iv:
                     spread, spread_status = calculate_iv_hv_spread(current_iv, hv_val)
-                    stat("IV/HV Spread", f"{spread:.1f}%", spread_status)
-        
-        st.divider()
+                    stat("IV minus HV", f"{spread:.1f}%", spread_status)
         
         c1, c2, c3 = st.columns(3)
         
         curr, prev = get_technicals(st.session_state.hist_data)
         ema_status = "Bullish Cross" if curr['ema8'] > curr['ema20'] else "Bearish Separation"
-        c1.metric("8/20 EMA Status", ema_status)
-        c1.caption(f"{curr['ema8'] - curr['ema20']:.2f} delta")
+        c1.metric("8 and 20-day averages", "8-day is above" if curr['ema8'] > curr['ema20'] else "8-day is below")
+        c1.caption(f"Gap of \\${abs(curr['ema8'] - curr['ema20']):.2f}")
         if curr['ema8'] > curr['ema20'] and prev['ema8'] <= prev['ema20']:
-            c1.success("Just crossed bullish")
+            c1.caption("It crossed above today")
         
         macd_dir = "Improving" if curr['hist'] > prev['hist'] else "Fading"
-        c2.metric("MACD Momentum", macd_dir)
-        c2.caption(f"{curr['hist']:.3f} hist")
+        c2.metric("MACD momentum", macd_dir)
+        c2.caption(f"Histogram {curr['hist']:.3f}")
         
-        pos = "Upper Half" if S > curr['sma20'] else "Lower Half"
-        c3.metric("Bollinger Position", pos)
-        c3.caption(f"{((S - curr['lower'])/(curr['upper'] - curr['lower']))*100:.1f}% Band")
+        pos = "Upper half" if S > curr['sma20'] else "Lower half"
+        c3.metric("Bollinger position", pos)
+        c3.caption(f"{((S - curr['lower'])/(curr['upper'] - curr['lower']))*100:.0f}% of the way from the lower to the upper band")
         if S > curr['upper']:
-            c3.warning("Overextended")
+            c3.caption("Above the upper band")
     else:
         st.info("Analyze a ticker to see technical analysis")
 
@@ -3120,7 +3091,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
             # Buttons below chat
             col1, col2 = st.columns(2)
             with col1:
-                if st.button("Refresh AI Analysis", use_container_width=True):
+                if st.button("Refresh AI analysis", use_container_width=True):
                     st.session_state.ai_brief = ""
                     st.session_state.chat_history = []
                     st.session_state.initial_ai_message_sent = False
@@ -3133,7 +3104,7 @@ Keep it professional, concise, and actionable. Focus on the intersection of macr
                     st.rerun()
             
             with col2:
-                if st.button("Clear Chat History", use_container_width=True):
+                if st.button("Clear chat history", use_container_width=True):
                     st.session_state.chat_history = []
                     st.session_state.initial_ai_message_sent = False
                     st.rerun()
@@ -3151,9 +3122,7 @@ with t_edu:
     What every indicator in the app means, and how to use it.
     """)
     
-    st.divider()
-    
-    st.subheader("Option pick - the rules")
+    st.subheader("Option pick rules")
     st.markdown("""
     | Rule | What the app does |
     |------|-------------------|
@@ -3167,85 +3136,56 @@ with t_edu:
     These rules did best in past-price tests, but the tests used estimated option prices.
     """)
     
-    st.divider()
-    
     st.subheader("Workspace adjuster")
     st.markdown("""
-    The Workspace Adjuster lets you select ANY expiry date. The Conservative (0.60-0.80 delta), Aggressive (0.45-0.55) and Speculative (0.30-0.40) tabs show the strike that fits each range for that expiry. Changing it doesn't change the Dashboard's option pick.
+    The workspace adjuster in the sidebar lets you select any expiry date. The Conservative (0.60-0.80 delta), Aggressive (0.45-0.55) and Speculative (0.30-0.40) tabs show the strike that fits each range for that expiry. Changing it doesn't change the Dashboard's option pick.
     """)
     
-    st.divider()
-    
-    st.subheader("Gamma/theta ratio")
+    st.subheader("Option figures")
     st.markdown("""
-    | Indicator | What It Measures | How To Use |
-    |-----------|------------------|------------|
-    | **Gamma/Theta Ratio** | Acceleration vs time decay | > 1.0 = Good acceleration potential; > 1.5 = Excellent for 5-day targets |
+    | Figure | What it measures | How to read it |
+    |--------|------------------|----------------|
+    | **IV minus HV** | Implied against historical volatility | More than 10 points above: options are expensive. More than 10 below: cheap |
+    | **Put minus call volatility (skew)** | Which side costs more | Above zero: puts cost more. Below zero: calls cost more |
+    | **Term structure** | Implied volatility across expiry dates | Rising is normal. Falling can mean market stress |
+    | **Put/call ratio (volume)** | Puts traded for every call | Above 1.2 leans bearish. Below 0.8 leans bullish |
+    | **Beta** | How much the stock moves against the market | Above 1.2 moves more. Below 0.8 moves less |
+    | **Gamma/theta ratio** | Speed of gains against daily time decay | Above 1 means a quick move helps more than a day's wait costs |
     """)
     
-    st.divider()
+    st.subheader("Check liquidity first")
+    st.markdown("Liquidity is how easily you can get in and out. Check it before any other option figure.")
     
-    st.subheader("Advanced quantitative indicators")
-    st.markdown("""
-    | Indicator | What It Measures | How To Use |
-    |-----------|------------------|------------|
-    | **IV/HV Spread** | Implied vs Historical Volatility | IV > HV = expensive options; IV < HV = cheap options |
-    | **Put/Call Skew** | Difference in put vs call IV | Positive skew = bullish bias; Negative skew = bearish bias |
-    | **Term Structure** | IV across different expiries | Contango (upward) = normal; Backwardation (downward) = market stress |
-    """)
-    
-    st.divider()
-    
-    st.subheader("Put/Call ratio & beta adjustment")
-    st.markdown("""
-    | Indicator | What It Measures | How To Use |
-    |-----------|------------------|------------|
-    | **Put/Call Ratio (Volume)** | Ratio of put volume to call volume | > 1.2 = Bearish sentiment; < 0.8 = Bullish sentiment |
-    | **Beta** | Stock volatility relative to market (SPY) | Beta > 1.2 = More volatile; Beta < 0.8 = Less volatile |
-    | **Beta-Adjusted Risk** | Risk score multiplied by beta factor | Higher beta = higher effective risk |
-    """)
-    
-    st.divider()
-           
-    st.subheader("Liquidity indicators - your first filter")
-    st.markdown("**Before looking at any other metric, check liquidity first.**")
-    
-    with st.expander("Volume Today - How to Use", expanded=False):
+    with st.expander("Volume today", expanded=False):
         st.markdown("""
-        | Volume | Rating | Action |
+        | Contracts traded today | What the app calls it | What it means |
         |--------|--------|--------|
-        | 200+ | Excellent | Safe to trade any position size |
-        | 100-199 | Good | Acceptable for positions under 50 contracts |
-        | 50-99 | Caution | Only for positions under 10 contracts |
-        | 10-49 | Danger | Avoid unless absolutely necessary |
-        | <10 | Toxic | Never trade |
+        | 200 or more | Actively traded | Usually easy to get in and out |
+        | 50 to 199 | Moderately traded | Fine for smaller positions |
+        | 10 to 49 | Thinly traded | The price gap is likely to be wide |
+        | Under 10 | Very thinly traded | Common a year out. Check the price gap and use a limit order |
         """)
     
-    with st.expander("Bid-Ask Spread - Your Real Transaction Cost", expanded=False):
+    with st.expander("Gap between the buying and selling price", expanded=False):
         st.markdown("""
-        | Spread % | Grade | Implication |
+        | Gap | Rating | Rough cost of buying and then selling |
         |----------|-------|-------------|
-        | < 2% | Excellent | Round-trip cost <4% |
-        | 2-5% | Acceptable | Round-trip cost 4-10% |
-        | 5-10% | Wide | Cost 10-20% |
-        | > 10% | Toxic | Avoid |
+        | Under 2% | Very good | Under 2% |
+        | 2% to 5% | Acceptable | 2% to 5% |
+        | 5% to 10% | Wide | 5% to 10% |
+        | Over 10% | Too wide | Avoid: the app won't pick it |
         """)
     
-    st.divider()
-    
-    st.subheader("Greeks - understanding your risk exposures")
+    st.subheader("The Greeks")
     st.markdown("""
-    | Greek | What It Measures | Target Range |
+    | Greek | What it measures | What to look for |
     |-------|------------------|--------------|
-    | Delta (Δ) | Probability of profit / Price sensitivity | Conservative: 0.60-0.80 |
-    | Theta (θ) | Daily time decay | < 2% of premium/day |
-    | Vega (ν) | Volatility exposure | Lower for longer holds |
-    | Gamma (Γ) | Delta acceleration | Manageable with 60+ DTE |
-    """)
-    
-    st.divider()
+    | **Delta** | How much the option moves when the stock moves $1 | About 0.70 for the option pick |
+    | **Theta** | Value lost each day | Smaller is better when you hold for months |
+    | **Vega** | How much the price depends on volatility | Higher the further away the expiry is |
+    | **Gamma** | How quickly delta changes | Low a year out, high close to expiry |
+    """.replace("$", "\\$"))
     
     st.warning("""
-    **Remember:** No indicator is perfect. Always size positions appropriately 
-    (never risk more than 1-2% of account per trade) and follow your exit plan.
+    No indicator is always right. Never risk more than 1% to 2% of your account on one trade, and follow your exit plan.
     """)
