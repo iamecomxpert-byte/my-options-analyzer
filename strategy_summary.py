@@ -27,6 +27,7 @@ STYLE = """<style>
 [data-testid="stMetricValue"]{font-size:1.5rem;line-height:1.35}
 [data-testid="stMetricValue"] *{white-space:normal;overflow:visible;text-overflow:clip}
 [data-testid="stMetricLabel"]{color:#55615e}
+[data-testid="stElementContainer"]:has([data-testid="stMetric"])+[data-testid="stElementContainer"]:has([data-testid="stCaptionContainer"]){margin-top:-12px}
 [data-testid="stMain"] h2{font-size:1.75rem;font-weight:600;letter-spacing:0}
 [data-testid="stMain"] h3{font-size:1.2rem;font-weight:600;letter-spacing:0}
 [data-testid="stMain"] h4{font-size:1rem;font-weight:600;letter-spacing:0}
@@ -50,6 +51,8 @@ STYLE = """<style>
 .tk-line i{position:absolute;display:block}
 .tk-line span{position:absolute;transform:translateX(-50%);white-space:nowrap;font-size:.875rem;color:#55615e}
 @media (max-width:640px){
+[data-testid="stMetricValue"]{font-size:1.2rem}[data-testid="stMetricLabel"] *{white-space:normal}
+[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]):not(:has(table))>[data-testid="stColumn"]{min-width:calc(50% - 1rem);flex:1 1 calc(50% - 1rem)}
 [data-testid="stMainBlockContainer"]{padding:3.5rem 1rem 3rem}
 [data-testid="stMarkdownContainer"] table{display:block;overflow-x:auto}
 .tk-grid{grid-template-columns:1fr 1fr}.tk-grid>div{padding:12px 16px}.tk-top{padding:16px}

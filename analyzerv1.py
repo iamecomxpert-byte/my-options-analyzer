@@ -25,6 +25,7 @@ from strategy_summary import (
     COLORS, INK, STYLE, build_summary, card, factor_line, parse_saturday_rows, plain, read_sheet_values, render_summary,
 )
 from market_note import market_line
+from volume_profile import show_volume_profile
 from analysis_engine import (
     AnalyzerConfig,
     evaluate_ticker,
@@ -1993,6 +1994,8 @@ with t_dashboard:
         hist_chart = hist_chart.rename(columns={"ema8": "8-day average", "ema20": "20-day average", "upper": "Upper band", "lower": "Lower band"})
         chart_cols = ['Close', '8-day average', '20-day average'] + (['Upper band', 'Lower band'] if show_bb else [])
         st.line_chart(hist_chart[chart_cols], color=["#1b2422", "#2f7fc1", "#c08a2b"] + (["#9aa6a1", "#9aa6a1"] if show_bb else []))
+        show_volume_profile(st.session_state.current_ticker, S, hist_data)  # information only
+
         # ============================================================
         # TRADING DECISION FRAMEWORK (Enhanced Robust Logic)
         # ============================================================
@@ -2070,11 +2073,14 @@ with t_dashboard:
         with col_q4:
             stat("Target", f"${decision['target_price']:.2f}", f"{decision['target_percent']:.1f}% upside")
 
-        st.caption(
-            f"Planned amount for shares: **\\${decision['alloc_usd']:.2f}** ({decision['position_size']}), "
-            f"about **{decision['est_shares']}** shares at today's price."
-            + (" Set a stop alarm and a target alarm as soon as you buy." if cfg.require_exit_alarms else "")
-        )
+        if decision['alloc_usd'] > 0:
+            st.caption(
+                f"Planned amount for shares: **\\${decision['alloc_usd']:.2f}** ({plain(decision['position_size'])}), "
+                f"about **{decision['est_shares']}** shares at today's price."
+                + (" Set a stop alarm and a target alarm as soon as you buy." if cfg.require_exit_alarms else "")
+            )
+        else:
+            st.caption("No money is planned for this stock today.")
         
         # --- Expandable: Why this recommendation ---
         with st.expander("Why this recommendation", expanded=False):
@@ -2539,7 +2545,7 @@ with t_analysis:
                     ("Most you can lose", reco_cost),
                     ("Hold for up to", f"{reco_hold} days"),
                     ("Sell by", reco_date),
-                    ("Volume today", f"{best_contract['volume']:,} contracts"),
+                    ("Volume today", f"{best_contract['volume']:,}"),
                     ("Open interest", f"{best_contract['open_interest']:,}"),
                     ("Bid-ask spread", f"${best_contract['spread']:.2f} ({best_contract['spread_pct']:.1f}%)"),
                     ("Liquidity", best_contract['liquidity_status']),
@@ -2636,9 +2642,11 @@ with t_quant:
     if st.session_state.price and st.session_state.expiries:
         S = st.session_state.price
         st.header(f"Quant analytics: {st.session_state.current_ticker}")
-        st.markdown("Option market and volatility figures. The Dashboard decides whether to buy.")
-        
         current_expiry = st.session_state.expiries[0] if st.session_state.expiries else None
+        st.markdown(
+            f"Option market and volatility figures for the nearest expiry, {pd.to_datetime(current_expiry):%d %b %Y}. "
+            "The Dashboard uses a later expiry, so its figures differ. The Dashboard decides whether to buy."
+        )
         
         if current_expiry:
             calls_df, puts_df = get_cached_option_chain(st.session_state.current_ticker, current_expiry)
@@ -2734,7 +2742,7 @@ with t_tech:
             rsi_val = 50.0
             hv_val = 0.0
         
-        col_a1, col_a2, col_a3 = st.columns(3)
+        col_a1, col_a2, col_a3, col_a4 = st.columns(4)
         with col_a1:
             stat("Typical daily move (ATR, 14 days)", f"${atr_val:.2f}", f"{atr_pct:.1f}% of price")
         with col_a2:
@@ -2751,9 +2759,10 @@ with t_tech:
                 current_iv = calls_df.iloc[atm_idx]['impliedVolatility'].iloc[0] if not calls_df.empty else None
                 if current_iv:
                     spread, spread_status = calculate_iv_hv_spread(current_iv, hv_val)
-                    stat("IV minus HV", f"{spread:.1f}%", spread_status)
+                    with col_a4:
+                        stat("IV minus HV", f"{spread:.1f}%", spread_status)
         
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, _ = st.columns(4)
         
         curr, prev = get_technicals(st.session_state.hist_data)
         ema_status = "Bullish Cross" if curr['ema8'] > curr['ema20'] else "Bearish Separation"
